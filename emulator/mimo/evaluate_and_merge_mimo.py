@@ -51,8 +51,13 @@ def _merge_complete(fout, configs, args) -> bool:
     """fout exists, skipped no config, used exactly these configs, and is newer than their inputs."""
     if not os.path.exists(fout):
         return False
-    with xr.open_dataset(fout) as d:
-        skipped, used = d.attrs.get("skipped_configs", ""), d.attrs.get("configs", "")
+    try:
+        with xr.open_dataset(fout) as d:
+            skipped, used = d.attrs.get("skipped_configs", ""), d.attrs.get("configs", "")
+    except (OSError, ValueError, RuntimeError) as e:  # empty / truncated file from an interrupted write
+        print(f"[evaluate_and_merge_mimo] WARNING: {fout} is unreadable ({type(e).__name__}: "
+              f"{str(e).splitlines()[0][:120]}); redoing")
+        return False
     if skipped:
         print(f"[evaluate_and_merge_mimo] {fout} skipped {skipped}; redoing")
         return False
@@ -180,7 +185,13 @@ def main():
 
     os.makedirs(args.save_dir, exist_ok=True)
     fout = os.path.join(args.save_dir, f"MISR_{dx * 1e3:.0f}m_80x80km_{args.time:.1f}h_optical_thickness_predicted{tag}.nc")
-    ds.to_netcdf(fout)
+    tmp = fout + ".part"  # write then rename, so an interrupted job never leaves a half-written .nc
+    try:
+        ds.to_netcdf(tmp)
+        os.replace(tmp, fout)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     print(f"wrote {fout}")
 
 

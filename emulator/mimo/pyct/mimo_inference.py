@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -118,6 +119,68 @@ def apply_calibration(loc: np.ndarray, scale: np.ndarray, angles: Sequence[float
         loc[..., c, :] = m + float(p.get("t_spread", 1.0)) * (loc[..., c, :] - m)
         scale[..., c, :] = float(p.get("t_scale", 1.0)) * scale[..., c, :]
     return loc, scale
+
+
+def apply_output_clamp(loc: np.ndarray, scale: np.ndarray, config: Dict[str, Any], out_scaler,
+                       n_views: int) -> Tuple[np.ndarray, np.ndarray, Optional[Dict[str, Any]]]:
+    """Optional physical-unit clamp of member locations and scales (before calibration).
+
+    ``config["output_clamp"]`` (absent or null: no-op), keys in COT units::
+
+        loc_min: 0.0          # null: no lower bound on member locations
+        loc_max: auto         # auto: loc_max_factor x training-target max (MinMax data_max_)
+        loc_max_factor: 1.5
+        scale_max: auto       # auto: scale_max_frac x training-target range; Laplace b / Gaussian sigma
+        scale_max_frac: 0.25
+
+    The training-time clamp acts in scaled units (eps_max = 1e3), which is far above any
+    physical value after unscaling, so a diverging scale head is not bounded at inference.
+    """
+    oc = config.get("output_clamp")
+    if not oc:
+        return loc, scale, None
+    oc = dict(oc)
+    lo_t = hi_t = None
+    if out_scaler is not None and hasattr(out_scaler, "data_max_"):
+        lo_t = np.resize(np.asarray(out_scaler.data_min_, np.float64).ravel(), n_views)
+        hi_t = np.resize(np.asarray(out_scaler.data_max_, np.float64).ravel(), n_views)
+
+    def _bound(key, auto):
+        v = oc.get(key, "auto")
+        if v is None:
+            return None
+        if isinstance(v, str) and v.lower() == "auto":
+            if auto is None:
+                warnings.warn(f"output_clamp.{key}=auto needs a MinMax output scaler; {key} not applied")
+            return auto
+        return np.full(n_views, float(v))
+
+    lmin = oc.get("loc_min", 0.0)
+    lmax = _bound("loc_max", None if hi_t is None else float(oc.get("loc_max_factor", 1.5)) * hi_t)
+    smax = _bound("scale_max", None if hi_t is None else float(oc.get("scale_max_frac", 0.25)) * (hi_t - lo_t))
+    loc, scale = loc.copy(), scale.copy()
+    info = {"loc_min": lmin, "loc_max": None if lmax is None else [float(v) for v in lmax],
+            "scale_max": None if smax is None else [float(v) for v in smax], "frac_loc": [], "frac_scale": []}
+    for c in range(n_views):
+        lc, sc_ = loc[..., c, :], scale[..., c, :]
+        n = max(lc.size, 1)
+        hit_l = np.zeros(lc.shape, bool)
+        if lmin is not None:
+            hit_l |= lc < float(lmin)
+        if lmax is not None:
+            hit_l |= lc > lmax[c]
+        hit_s = (sc_ > smax[c]) if smax is not None else np.zeros(sc_.shape, bool)
+        lo = None if lmin is None else float(lmin)
+        hi = None if lmax is None else float(lmax[c])
+        if lo is not None or hi is not None:
+            loc[..., c, :] = np.clip(lc, lo, hi)
+        if smax is not None:
+            scale[..., c, :] = np.minimum(sc_, smax[c])
+        info["frac_loc"].append(float(hit_l.sum() / n))
+        info["frac_scale"].append(float(hit_s.sum() / n))
+    print(f"[output_clamp] loc clipped {np.round(info['frac_loc'], 5).tolist()}, "
+          f"scale capped {np.round(info['frac_scale'], 5).tolist()} (fraction of member-pixels per view)")
+    return loc, scale, info
 
 
 # --------------------------------------------------------------------------- #
@@ -338,6 +401,7 @@ def predict_scene_views(model, config: Dict[str, Any], input_fname: str, target_
         loc, scale = unproj(loc), unproj(scale)
         rt = unproj(rt) if rt is not None else None
 
+    loc, scale, clamp_info = apply_output_clamp(loc, scale, cfg, out_scaler, C)
     calib = load_calibration(cfg) if calibration == "auto" else calibration
     loc, scale = apply_calibration(loc, scale, angles, calib)
     family = "laplace" if model.loss_fn.name.startswith("laplace") else "gaussian"
@@ -349,6 +413,8 @@ def predict_scene_views(model, config: Dict[str, Any], input_fname: str, target_
            "loc": loc.astype(np.float32), "scale": np.maximum(scale, 0).astype(np.float32),
            "family": family, "y_slice": (r0, r1), "calibrated": calib is not None,
            "unscale_a": a_aff, "unscale_c": c_aff}
+    if clamp_info is not None:
+        out["output_clamp"] = clamp_info
     if rt is not None:
         out["tau_roundtrip"] = rt.astype(np.float32)
     return out

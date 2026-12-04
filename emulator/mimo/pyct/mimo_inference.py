@@ -15,7 +15,8 @@ UQ analysis and the reconstruction case study).
   outputs. The forward/inverse round trip of the true COT (``tau_roundtrip``) is returned
   as the registration floor of the multi-angle design.
 * Optional post-hoc recalibration (``apply_calibration: true``; file written by
-  ``recalibrate.py``): ``loc_s <- m + t_spread (loc_s - m)``, ``b_s <- t_scale b_s``.
+  ``recalibrate.py``): ``loc_s <- gain (m + t_spread (loc_s - m)) + shift``, ``b_s <- |gain| t_scale b_s``
+  (gain = 1, shift = 0 unless fitted with method two_param_gain / two_param_shift).
 * Optional ``region = (y0, y1)`` (fractions of the y extent) restricts prediction and
   output to a y band (used for the validation / calibration halves of a scene).
 """
@@ -116,8 +117,9 @@ def apply_calibration(loc: np.ndarray, scale: np.ndarray, angles: Sequence[float
         if p is None:
             raise KeyError(f"no calibration parameters for vza {angle_key(a)} in calibration file")
         m = loc[..., c, :].mean(-1, keepdims=True)
-        loc[..., c, :] = m + float(p.get("t_spread", 1.0)) * (loc[..., c, :] - m)
-        scale[..., c, :] = float(p.get("t_scale", 1.0)) * scale[..., c, :]
+        g, sh = float(p.get("gain", 1.0)), float(p.get("shift", 0.0))     # optional location correction
+        loc[..., c, :] = g * (m + float(p.get("t_spread", 1.0)) * (loc[..., c, :] - m)) + sh
+        scale[..., c, :] = abs(g) * float(p.get("t_scale", 1.0)) * scale[..., c, :]
     return loc, scale
 
 

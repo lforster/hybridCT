@@ -13,7 +13,13 @@ Transform of the S-member Laplace (Gaussian) mixture, per view angle:
     loc_s'   = m + t_spread * (loc_s - m),    m = mean_s loc_s     (epistemic spread)
     scale_s' = t_scale * scale_s                                   (aleatoric width)
 
-``method: scale_only`` fits t_scale (t_spread = 1); ``two_param`` fits both. The parameters
+``method: scale_only`` fits t_scale (t_spread = 1); ``two_param`` fits both. Two optional
+location corrections (for a systematic bias, e.g. the multi-angle network) add one parameter:
+
+    two_param_shift:  loc_s'' = loc_s' + shift          (additive, COT units)
+    two_param_gain:   loc_s'' = gain * loc_s'           (multiplicative; scale_s' also x gain)
+
+The parameters
 minimise the exact mixture NLL (a strictly proper score, so the mean is unchanged and no
 coverage level is targeted) on the calibration region, optimised in log space with L-BFGS-B
 (bounds +/- 3, i.e. factors 0.05 - 20).
@@ -55,9 +61,20 @@ from emulator.mimo.run_uq_analysis import STYLE, WIDTH, save_fig, to_latex  # no
 LEVELS = np.round(np.linspace(0.05, 0.95, 19), 2)
 
 
-def transform(loc, scale, ts, te):
+METHODS = ("scale_only", "two_param", "two_param_shift", "two_param_gain")
+
+
+def transform(loc, scale, ts, te, gain=1.0, shift=0.0):
     m = loc.mean(-1, keepdims=True)
-    return m + te * (loc - m), ts * scale
+    return gain * (m + te * (loc - m)) + shift, abs(gain) * ts * scale
+
+
+def _unpack(p, method, y_sd):
+    ts = float(np.exp(p[0]))
+    te = float(np.exp(p[1])) if method != "scale_only" else 1.0
+    gain = float(np.exp(p[2])) if method == "two_param_gain" else 1.0
+    shift = float(p[2] * y_sd) if method == "two_param_shift" else 0.0
+    return ts, te, gain, shift
 
 
 def pixels(out, c, thr, max_px, rng):
@@ -71,21 +88,23 @@ def pixels(out, c, thr, max_px, rng):
 
 
 def fit(y, loc, scale, family, method, bound=3.0):
+    """Returns (t_scale, t_spread, nll_after, nll_before, at_bound, gain, shift)."""
+    if method not in METHODS:
+        raise ValueError(f"unknown recalibration method {method!r} (choose from {METHODS})")
+    y_sd = float(np.std(y)) or 1.0           # shift is optimised in units of std(y)
+
     def obj(p):
-        ts = np.exp(p[0])
-        te = np.exp(p[1]) if method == "two_param" else 1.0
-        l2, s2 = transform(loc, scale, ts, te)
+        l2, s2 = transform(loc, scale, *_unpack(p, method, y_sd))
         return float(U.nll(y, l2, s2, family).mean())
-    n = 2 if method == "two_param" else 1
+    n = {"scale_only": 1, "two_param": 2}.get(method, 3)
     best = None
     for x0 in ([0.0] * n, [0.5] * n, [-0.5] * n):
         r = minimize(obj, np.array(x0), method="L-BFGS-B", bounds=[(-bound, bound)] * n)
         if best is None or r.fun < best.fun:
             best = r
-    ts = float(np.exp(best.x[0]))
-    te = float(np.exp(best.x[1])) if method == "two_param" else 1.0
+    ts, te, gain, shift = _unpack(best.x, method, y_sd)
     at_bound = bool(np.any(np.abs(best.x) > bound - 1e-3))
-    return ts, te, float(best.fun), obj(np.zeros(n)), at_bound
+    return ts, te, float(best.fun), obj(np.zeros(n)), at_bound, gain, shift
 
 
 def scores(y, loc, scale, family):
@@ -189,21 +208,26 @@ def main():
                  "created": datetime.now().isoformat(timespec="seconds"), "angles": {}}
         for c, ang in enumerate(o_fit["angles"]):
             y, loc, scale = pixels(o_fit, c, thr, max_px, rng)
-            ts, te, nll_after, nll_before, at_b = fit(y, loc, scale, fam, method)
-            calib["angles"][angle_key(ang)] = {"t_scale": ts, "t_spread": te}
+            ts, te, nll_after, nll_before, at_b, gain, shift = fit(y, loc, scale, fam, method)
+            calib["angles"][angle_key(ang)] = {"t_scale": ts, "t_spread": te,
+                                               **({"gain": gain} if method == "two_param_gain" else {}),
+                                               **({"shift": shift} if method == "two_param_shift" else {})}
             row = {"group": group, "network": tag, "vza": float(ang), "method": method, "t_scale": ts, "t_spread": te,
+                   "gain": gain, "shift": shift, "bias_fit_before": float(loc.mean(-1).mean() - y.mean()),
                    "N_fit": int(y.size), "NLL_fit_before": nll_before, "NLL_fit_after": nll_after,
                    "at_bound": at_b}
             if o_chk is not None:
                 yc, lc, sc = pixels(o_chk, c, thr, max_px, rng)
                 b = scores(yc, lc, sc, fam)
-                l2, s2 = transform(lc, sc, ts, te)
+                l2, s2 = transform(lc, sc, ts, te, gain, shift)
+                row["bias_check_before"] = float(lc.mean(-1).mean() - yc.mean())
+                row["bias_check_after"] = float(l2.mean(-1).mean() - yc.mean())
                 af = scores(yc, l2, s2, fam)
                 curves[(group, tag, float(ang))] = (b.pop("curve"), af.pop("curve"))
                 row.update({f"{k}_check_before": v for k, v in b.items()})
                 row.update({f"{k}_check_after": v for k, v in af.items()})
             rows.append(row)
-            print(f"   vza {ang:+5.1f}: t_scale={ts:.3f} t_spread={te:.3f}  NLL {nll_before:.3f} -> {nll_after:.3f}"
+            print(f"   vza {ang:+5.1f}: t_scale={ts:.3f} t_spread={te:.3f} gain={gain:.3f} shift={shift:+.3f}  NLL {nll_before:.3f} -> {nll_after:.3f}"
                   + (f"  check cov80 {row['cov80_check_before']:.3f} -> {row['cov80_check_after']:.3f}" if o_chk else ""))
         fcal = mcfg.get("calibration_file") or calibration_path(mcfg)
         if not a.dry_run:

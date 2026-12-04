@@ -1,0 +1,44 @@
+# run_followup_tests.py: follow-up tests from the 40 m results check-in (keys not set here use the
+# script defaults). Every stage warns and skips when its inputs are missing.
+output_dir: output/followup_40m
+compare_dir: output/compare_40m              # C3_RMSE_wide.csv joins the clear-sky check (T1)
+
+inputs:                                      # T1, CPU
+  reference: baseline_10.5h                  # same cloud field as the OOD radiance files
+  datasets: null                             # null = every dataset in uq_eval_40m_single_raw.yaml
+  cot_threshold: 1.0                         # cloudy pixels (reference COT)
+  clear_threshold: 0.05                      # clear pixels
+  max_shift_px: 200
+  min_corr_drop: 0.15                        # flag when |rho(rad, COT)| drops by more than this vs the reference
+  clear_ratio_flag: 1.5
+  # Cox-Munk glint index; needs azimuths that are not in the radiance files (data needed):
+  # glint_geometry: {sza: 40.0, saa: 320.0, vaa: {"-70.5": ..., "-60.0": ..., "+0.0": ..., ...}}
+  glint_geometry: null
+
+ood_score:                                   # T2, CPU; needs output/reptax_40m/bundles
+  reference: baseline_10.5h
+  layers: [enc1, bott, d1]
+  n_components: 32
+
+diversity:                                   # T3, GPU; existing sweep trials, no retraining
+  bases: [nadir, n261, "261", multiangle]
+  by: [p_mimo_input_repetition_probability]  # add p_mimo_batch_repetitions for the batch axis
+  max_per_base: 4
+  datasets: [baseline_10.5h, SZA20, SZA50, AOD0_WIND05, test_30h]
+  reference: baseline_10.5h
+
+bias:                                        # T4, GPU
+  methods: [two_param_shift, two_param_gain]
+  groups: [multi, single]
+  report_datasets: [test_30h, baseline_10.5h]
+
+calib3d:                                     # T5, CPU
+  extra_clouds: []                           # other cloud_index values of the 30 h scene, e.g. [12, 31, 77]
+  n_blocks: 4                                # y-block split of the case cloud when extra_clouds is empty
+  case_n_samples: null
+
+registration:                                # T6, GPU export + CPU CKA
+  heights_km: [1.0, 1.55, 2.0, 2.5]
+  dataset: baseline_10.5h
+  layers: [enc1, bott, d1]
+  reference_tag: nadir

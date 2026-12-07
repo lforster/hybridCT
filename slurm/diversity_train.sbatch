@@ -7,6 +7,12 @@
 #SBATCH --signal=SIGUSR1@120
 #SBATCH --requeue
 #SBATCH --output=logs/%x_%A_%a.out
+
+#SBATCH --partition=gpu
+#SBATCH --nodes=1
+#SBATCH -G 1
+
+
 # One diversity-loss retraining per array task (plan from make_diversity_variants.py --stage setup):
 #   sbatch --array=0-9 slurm/diversity_train.sbatch
 # Near the time limit Lightning saves hpc_ckpt_*.ckpt and requeues; the rerun resumes. Finished runs and

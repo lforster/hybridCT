@@ -1,0 +1,41 @@
+# run_release_prep.py: release preparation for the 40 m UQ product (steps 1-4 after the follow-up tests).
+# Keys not set here use the script defaults. Every stage warns and skips when its inputs are missing.
+output_dir: output/release_40m
+followup_yaml: config/followup_40m.yaml      # T1 input check and the reptax bundle location
+
+promote:                                     # step 1
+  base: n705
+  variant: n705_clamp_cal                    # clamped output + recalibration (CRPS 1.2-1.6 vs 23-41 raw)
+  deployed_config: config/deployed_40m/config_n705_mimo_evaluate.yaml
+
+exclude_datasets: [AOD0_WIND20]              # step 4: broken off-nadir radiances; regeneration needs new RT runs
+
+uq_configs:
+  single: [config/uq_eval_40m_single_raw.yaml, config/uq_eval_40m_single_cal.yaml]
+  multi: [config/uq_eval_40m_multi_raw.yaml, config/uq_eval_40m_multi_cal.yaml]
+compare_yaml: config/compare_40m.yaml
+recal_yaml: config/recalibration_40m.yaml
+
+clouds:                                      # step 3: held-out clouds of the 30 h scene
+  n_extra: 6                                 # array tasks 0..n_extra (task n_extra = original cloud 54)
+  area_ratio: [0.5, 2.0]                     # area relative to the original case cloud
+  edge_margin_px: 48                         # bounding box at least this far from the domain edge
+  min_separation_px: 100                     # centroid spacing between chosen clouds
+  n_samples: 32                              # MC SART samples per held-out cloud (original: 64)
+  angle_attribution: false                   # skip the 9 x n_samples per-angle SARTs for held-out clouds
+  case_configs:
+    single_cal_truthmask: ../../reconstruction/config/case_study_40m_single_cal_truthmask.yaml
+    single_cal_hullmask: ../../reconstruction/config/case_study_40m_single_cal_hullmask.yaml
+    multi_cal_truthmask: ../../reconstruction/config/case_study_40m_multi_cal_truthmask.yaml
+    multi_cal_hullmask: ../../reconstruction/config/case_study_40m_multi_cal_hullmask.yaml
+
+ood_diagnosis:                               # why OOD flagging is weak (CPU; reptax bundles)
+  reference: baseline_10.5h
+  layers: [enc1, bott, d1]
+  n_components: 32
+  n_boot: 200                                # block bootstrap over tile blocks
+  error_quantile: 0.9                        # "harmful" pixel = error above this ID quantile
+  fit_fractions: [0.25, 0.5, 1.0]            # reference-set size curve (does more ID data help?)
+  harmful_ratio: 1.2                         # OOD/ID median error below this = mild shift
+  min_rows: 50
+  seed: 0

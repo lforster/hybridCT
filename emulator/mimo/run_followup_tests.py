@@ -300,7 +300,18 @@ def stage_inputs(C: Dict, force: bool) -> None:
             r, r0 = crop_region(r, d.get("region")), crop_region(r0, ref.get("region"))
             t, t0 = crop_region(t, d.get("region")), crop_region(t0, ref.get("region"))
             if r.shape != r0.shape:
-                geo_rows.append({"dataset": name, "vza": a, "present": True, "flag": f"shape {r.shape} vs {r0.shape}"})
+                # a different scene/domain (e.g. test_30h: full 30 h scene vs the 10.5 h y-half reference):
+                # the pixelwise comparison with the reference is meaningless, so check the view against its
+                # own COT only (shape, NaNs, radiance-COT rank correlation).
+                if t is None or t.shape != r.shape:
+                    geo_rows.append({"dataset": name, "vza": a, "present": True, "own_scene": True,
+                                     "flag": f"radiance {r.shape} vs own COT {None if t is None else t.shape}"})
+                    continue
+                cl = t >= P["cot_threshold"]
+                geo_rows.append({"dataset": name, "vza": a, "present": True, "own_scene": True,
+                                 "nan_frac": float(np.mean(~np.isfinite(r))), "corr_same": np.nan,
+                                 "best_shift_px": 0, "corr_shifted": np.nan, "corr_mirror": np.nan,
+                                 "corr_rad_cot": spearman(r[cl], t[cl]), "cot_identical": True})
                 continue
             cloudy = t0 >= P["cot_threshold"]
             clear = t0 < P["clear_threshold"]
@@ -339,7 +350,8 @@ def stage_inputs(C: Dict, force: bool) -> None:
             f.append("NaNs")
         if not r.get("cot_identical", True):
             f.append("target differs from reference")
-        return "; ".join(f) or "ok"
+        own = r.get("own_scene") is True
+        return "; ".join(f) or ("ok (own-scene check)" if own else "ok")
     def safe_flag(r):
         try:
             return flag(r)

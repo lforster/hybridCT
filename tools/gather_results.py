@@ -29,6 +29,7 @@ Usage (repository root, any environment with Python 3):
   python gather_results.py --out ~/hct_results --tar --logs
   python gather_results.py --stages compare reptax --dry-run
   python gather_results.py --stages n705v followup --tar --logs   # variant study + follow-up tests
+  python gather_results.py --stages release case diversity --tar --logs   # release prep + diversity demo
 """
 from __future__ import annotations
 
@@ -60,6 +61,10 @@ STAGES = {
               (os.path.join(MIMO, "output", "compare_40m_*v"), None),
               (os.path.join(MIMO, "config", "*_variants"), None)],
     "followup": [(os.path.join(MIMO, "output", "followup_40m"), "")],
+    "diversity": [(os.path.join(MIMO, "output", "diversity_40m"), ""),
+                  (os.path.join(MIMO, "config", "deployed_40m_div"), "eval_configs")],
+    "release": [(os.path.join(MIMO, "output", "release_40m"), ""),
+                (os.path.join(MIMO, "output", "compare_40m"), "compare_40m")],
 }
 EXPECTED = {  # runs that should exist once the pipeline has finished (reported if missing)
     "uq": [f"{n}_{c}" for n in ("single", "multi") for c in ("raw", "cal")],
@@ -70,6 +75,11 @@ EXPECTED_FILES = {  # key outputs (relative to the repo) reported in STATUS.md w
     "followup": [os.path.join(MIMO, "output", "followup_40m", f) for f in (
         "T1_inputs.csv", "T1_clear_sky.csv", "T2_ood_scores.csv", os.path.join("diversity", "T3_diversity.csv"),
         os.path.join("bias", "T4_bias.csv"), "T5_3d_recal.csv", os.path.join("registration", "T6_registration_cka.csv"))],
+    "diversity": [os.path.join(MIMO, "output", "diversity_40m", f) for f in (
+        "plan.csv", "D_diversity.csv", "D_decision.csv", "DIVERSITY_STATUS.md")],
+    "release": [os.path.join(MIMO, "output", "release_40m", f) for f in (
+        "RELEASE_STATUS.md", "R2_test30h_inputs.csv", "R3_clouds.csv", "R3_3d_loco_summary.csv",
+        "R4_ood_diagnosis_summary.csv")],
 }
 KEEP = {".csv", ".tex", ".json", ".yaml", ".yml", ".txt", ".md", ".pdf", ".png", ".svg", ".jpg", ".jpeg"}
 FIG = {".pdf", ".png", ".svg", ".jpg", ".jpeg"}

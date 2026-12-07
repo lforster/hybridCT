@@ -208,6 +208,55 @@ def compute_uncertainties(criterion: UncertaintyLoss, y_preds: torch.Tensor, log
     return mean, aleatoric, epistemic
 
 
+DIVERSITY_LOSSES = ("none", "ncl", "spread_floor")
+
+
+def diversity_penalty(criterion: UncertaintyLoss, loc: torch.Tensor, log_param: torch.Tensor, y: torch.Tensor,
+                      kind: str, sel: Optional[torch.Tensor] = None, target: float = 0.25,
+                      cap: float = 1.0) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """Member-diversity penalty on a shared-input forward pass (every member saw the same tiles).
+
+    loc, log_param: [B, S, C, H, W]; y: [B, C, H, W]; sel: optional bool/0-1 pixel weights [B, C, H, W].
+    Returns (penalty to *add* to the loss, diagnostics). Both terms are bounded, so they cannot drive the
+    member spread without limit against the NLL:
+
+    ``ncl``           negative-correlation learning, scale-normalised: -mean_s min((loc_s - mean)^2 / b_s^2, cap),
+                      b_s = detached member std. Pushes members apart up to ~sqrt(cap) member std.
+    ``spread_floor``  ensemble spread-skill floor: (relu(log(target) - log(epi / MSE)))^2 with epi the mean
+                      unbiased member variance and MSE the (detached) squared error of the ensemble mean over
+                      the selected pixels. Zero once the epistemic variance is at least ``target`` x MSE.
+    """
+    S = loc.shape[1]
+    zero = loc.new_zeros(())
+    if kind == "none" or S < 2:
+        return zero, {}
+    loc, log_param, y = loc.float(), log_param.float(), y.float()
+    m = loc.mean(dim=1)
+    d2 = torch.square(loc - m[:, None])
+    w = torch.ones_like(m) if sel is None else sel.to(m.dtype)
+    if float(w.sum()) <= 0:
+        w = torch.ones_like(m)
+    epi = d2.sum(dim=1) / (S - 1)
+    with torch.no_grad():
+        mse = (torch.square(m - y) * w).sum() / w.sum()
+        ale = (torch.square(criterion.std(loc, log_param)).mean(dim=1) * w).sum() / w.sum()
+    epi_mean = (epi * w).sum() / w.sum()
+    diag = {"epi_var": epi_mean.detach(), "ale_var": ale, "mse_mean": mse,
+            "epi_frac": (epi_mean / (epi_mean + ale).clamp_min(1e-12)).detach()}
+    if kind == "ncl":
+        with torch.no_grad():
+            b2 = torch.square(criterion.std(loc, log_param)).clamp_min(1e-8)
+        r = torch.clamp(d2 / b2, max=float(cap)).mean(dim=1)
+        pen = -(r * w).sum() / w.sum()
+    elif kind == "spread_floor":
+        ratio = epi_mean / mse.clamp_min(1e-12)
+        pen = torch.square(F.relu(math.log(float(target)) - torch.log(ratio.clamp_min(1e-12))))
+        diag["spread_skill_ratio"] = ratio.detach()
+    else:
+        raise ValueError(f"Unknown diversity loss '{kind}' (use one of {DIVERSITY_LOSSES})")
+    return pen, diag
+
+
 def count_trainable_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
@@ -325,7 +374,9 @@ class MimoUnetModel(pl.LightningModule):
                  loss_buffer_temperature: float = 0.3, input_repetition_probability: float = 0.0,
                  batch_repetitions: int = 1, scheduler_step_size: int = 20,
                  scheduler_gamma: float = 0.5, core_width_multiplier: Optional[int] = None,
-                 cloud_threshold_scaled: Optional[Sequence[float]] = None):
+                 cloud_threshold_scaled: Optional[Sequence[float]] = None,
+                 diversity_loss: str = "none", diversity_weight: float = 0.0, diversity_target: float = 0.25,
+                 diversity_fraction: float = 0.25, diversity_cap: float = 1.0):
         super().__init__()
         if out_channels % 2:
             raise ValueError("out_channels must be 2 * C_out (location and log-scale)")
@@ -339,6 +390,14 @@ class MimoUnetModel(pl.LightningModule):
         self.batch_repetitions = batch_repetitions
         self.scheduler_step_size = scheduler_step_size
         self.scheduler_gamma = scheduler_gamma
+        # optional member-diversity term (off by default; see diversity_penalty)
+        self.diversity_loss = (diversity_loss or "none").lower()
+        if self.diversity_loss not in DIVERSITY_LOSSES:
+            raise ValueError(f"Unknown diversity loss '{diversity_loss}' (use one of {DIVERSITY_LOSSES})")
+        self.diversity_weight = float(diversity_weight or 0.0)
+        self.diversity_target = float(diversity_target)
+        self.diversity_fraction = float(diversity_fraction)
+        self.diversity_cap = float(diversity_cap)
         self.model = MimoUNet(in_channels, out_channels, num_subnetworks, filter_base_count,
                               core_width_multiplier, center_dropout_rate, final_dropout_rate,
                               encoder_dropout_rate, core_dropout_rate, decoder_dropout_rate)
@@ -381,6 +440,21 @@ class MimoUnetModel(pl.LightningModule):
         self.loss_buffer.add(per_member)
         loss = (per_member * weights).mean()
         bs = self._bs()
+        if self.diversity_loss != "none" and self.diversity_weight > 0:
+            # extra forward pass on a slice of the batch with the same input for every member: the
+            # members' disagreement on identical inputs is the epistemic spread used at inference
+            k = max(1, int(round(image.shape[0] * self.diversity_fraction)))
+            q1, q2 = self(repeat_subnetworks(image[:k], self.num_subnetworks))
+            yk = label[:k]
+            sel = yk >= self._cloud_thr.to(yk.dtype)
+            if mask is not None:
+                sel = sel & (mask[:k] > 0)
+            pen, diag = diversity_penalty(self.loss_fn, q1, q2, yk, self.diversity_loss, sel,
+                                          self.diversity_target, self.diversity_cap)
+            loss = loss + self.diversity_weight * pen
+            self.log("train_diversity_penalty", pen.detach(), batch_size=bs)
+            for k_, v in diag.items():
+                self.log(f"train_div/{k_}", v, on_step=False, on_epoch=True, batch_size=bs)
         self.log("train_loss", per_member.mean(), batch_size=bs)
         for i in range(self.num_subnetworks):
             self.log(f"train_loss_{i}", per_member[i], batch_size=bs)
@@ -401,7 +475,7 @@ class MimoUnetModel(pl.LightningModule):
     def on_validation_epoch_start(self) -> None:
         self._val_acc = {k: [torch.zeros((), dtype=torch.float64, device=self.device),
                              torch.zeros((), dtype=torch.float64, device=self.device)]
-                         for k in ("nll_mix", "nll_mix_cloudy", "se_cloudy")}
+                         for k in ("nll_mix", "nll_mix_cloudy", "se_cloudy", "epi_cloudy", "ale_cloudy")}
 
     def _acc(self, key: str, values: torch.Tensor, sel: Optional[torch.Tensor] = None) -> None:
         v = values.double()
@@ -436,6 +510,8 @@ class MimoUnetModel(pl.LightningModule):
         self._acc("nll_mix", nll_mix)
         self._acc("nll_mix_cloudy", nll_mix, cloudy)
         self._acc("se_cloudy", (mean - label) ** 2, cloudy)
+        self._acc("epi_cloudy", epi, cloudy)
+        self._acc("ale_cloudy", ale, cloudy)
         return per_member.mean()
 
     def on_validation_epoch_end(self) -> None:
@@ -451,6 +527,9 @@ class MimoUnetModel(pl.LightningModule):
         self.log("val_nll_mixture", ratio("nll_mix"))
         self.log("val_nll_mixture_cloudy", ratio("nll_mix_cloudy"))
         self.log("metric_val/mse_cloudy", ratio("se_cloudy"))
+        epi_c, ale_c = ratio("epi_cloudy"), ratio("ale_cloudy")
+        self.log("metric_val/epi_frac_cloudy", epi_c / (epi_c + ale_c).clamp_min(1e-12))
+        self.log("metric_val/spread_skill_cloudy", epi_c / ratio("se_cloudy").clamp_min(1e-12))
         self.log("metric_val/cloudy_fraction", (acc["nll_mix_cloudy"][1] / acc["nll_mix"][1].clamp_min(1)).float())
         self._val_acc = None
 
@@ -482,7 +561,12 @@ class MimoUnetModel(pl.LightningModule):
             scheduler_step_size=g("scheduler_step_size", 20),
             scheduler_gamma=g("scheduler_gamma", 0.5),
             core_width_multiplier=g("mimo_core_width_multiplier", None),
-            cloud_threshold_scaled=g("_cloud_threshold_scaled", None))
+            cloud_threshold_scaled=g("_cloud_threshold_scaled", None),
+            diversity_loss=g("mimo_diversity_loss", "none"),
+            diversity_weight=g("mimo_diversity_weight", 0.0),
+            diversity_target=g("mimo_diversity_target", 0.25),
+            diversity_fraction=g("mimo_diversity_fraction", 0.25),
+            diversity_cap=g("mimo_diversity_cap", 1.0))
 
 
 def load_mimo_checkpoint(path: str, map_location="cpu") -> MimoUnetModel:

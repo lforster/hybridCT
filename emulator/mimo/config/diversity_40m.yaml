@@ -1,0 +1,29 @@
+# make_diversity_variants.py: diversity-loss retraining demo (paper "what's next"). Keys not set here use
+# the script defaults. Each base network's deployed sweep trial is retrained once per variant with the same
+# seed (rng_seed + seed_offset); `ctrl` has no diversity term, so deltas vs ctrl isolate the loss.
+output_dir: output/diversity_40m
+deploy_yaml: config/deploy_40m.yaml
+checkpoint_root: output/diversity_40m/train
+deploy_root: artifacts/mimo_unet/deployed_40m_div
+eval_config_dir: config/deployed_40m_div
+
+bases: [multiangle, nadir]          # multiangle: epistemic fraction ~0.02; nadir: single-angle reference
+seed_offset: 1
+train_overrides: {}                 # e.g. {epochs: 40} for a shorter demo
+
+variants:                           # mimo_diversity_* keys of pyct/mimo_unet.py (off unless set)
+  ctrl: {mimo_diversity_loss: none}
+  ncl010: {mimo_diversity_loss: ncl, mimo_diversity_weight: 0.1}
+  ncl030: {mimo_diversity_loss: ncl, mimo_diversity_weight: 0.3}
+  floor025: {mimo_diversity_loss: spread_floor, mimo_diversity_weight: 1.0, mimo_diversity_target: 0.25}
+  floor050: {mimo_diversity_loss: spread_floor, mimo_diversity_weight: 1.0, mimo_diversity_target: 0.5}
+# shared optional keys: mimo_diversity_fraction (batch share of the extra shared-input pass, 0.25),
+# mimo_diversity_cap (ncl bound on (loc_s - mean)^2 / b_s^2, 1.0)
+
+exclude_datasets: [AOD0_WIND20]
+reference: baseline_10.5h
+plot_datasets: [test_30h, baseline_10.5h, SZA50, AOD0_WIND05]
+decision:                           # "helps": OOD AUROC(epi) +0.03 vs ctrl, RMSE and CRPS within +5 %
+  min_auroc_gain: 0.03
+  max_rmse_increase: 0.05
+  max_crps_increase: 0.05

@@ -517,24 +517,24 @@ def analyze(cfg: Dict[str, Any]):
     # ---- Figures ---------------------------------------------------------- #
     ref_tabs = {a: subset(tables[(ref, a)], "cloudy", max_px, rng) for a in angles if (ref, a) in tables}
     if ref_tabs:
-        fig_reliability(ref_tabs, fam, curve_lv, colors, focus, fdir, fig_cfg)
-        fig_pit(ref_tabs, fam, fdir, fig_cfg)
-        fig_spread_skill(ref_tabs, colors, fdir, fig_cfg, A.get("n_bins_spread", 10))
-        fig_sparsification(ref_tabs, focus, fdir, fig_cfg)
+        _safe_fig(fig_reliability, ref_tabs, fam, curve_lv, colors, focus, fdir, fig_cfg)
+        _safe_fig(fig_pit, ref_tabs, fam, fdir, fig_cfg)
+        _safe_fig(fig_spread_skill, ref_tabs, colors, fdir, fig_cfg, A.get("n_bins_spread", 10))
+        _safe_fig(fig_sparsification, ref_tabs, focus, fdir, fig_cfg)
     if len(t2):
-        fig_ood(tables, datasets, ref, focus, groups, max_px, rng, fdir, fig_cfg)
+        _safe_fig(fig_ood, tables, datasets, ref, focus, groups, max_px, rng, fdir, fig_cfg)
     if len(t3) and (t3.dataset == ref).any():
-        fig_stratified(t3[t3.dataset == ref], strat_vars, colors, fdir, fig_cfg)
-    fig_vs_vza(t1[t1.subset == "cloudy"], datasets, fdir, fig_cfg)
+        _safe_fig(fig_stratified, t3[t3.dataset == ref], strat_vars, colors, fdir, fig_cfg)
+    _safe_fig(fig_vs_vza, t1[t1.subset == "cloudy"], datasets, fdir, fig_cfg)
     map_angle = float(A.get("map_angle", 0.0))
     rec_map = next((r for r in base if r["dataset"] == ref and float(r["angle"]) == map_angle), None)
     rec_map = load_arrays(rec_map) if rec_map is not None else None
     if rec_map is not None and rec_map["tau_true"].ndim == 2:
-        fig_maps(rec_map, thr, A.get("map_window"), fdir, fig_cfg)
+        _safe_fig(fig_maps, rec_map, thr, A.get("map_window"), fdir, fig_cfg)
     if len(t4) and t4.noise.nunique() > 1:
-        fig_noise(t4, colors, fdir, fig_cfg)
+        _safe_fig(fig_noise, t4, colors, fdir, fig_cfg)
     if ref_tabs:
-        fig_err_vs_std(ref_tabs, focus, fdir, fig_cfg)
+        _safe_fig(fig_err_vs_std, ref_tabs, focus, fdir, fig_cfg)
 
     with open(os.path.join(out_dir, "analysis_config_used.json"), "w") as f:
         json.dump(cfg, f, indent=2, default=str)
@@ -545,6 +545,15 @@ def analyze(cfg: Dict[str, Any]):
 # --------------------------------------------------------------------------- #
 # Figure helpers
 # --------------------------------------------------------------------------- #
+def _safe_fig(fn, *args, **kwargs):
+    """Run one figure; on error warn, close the figure and continue (tables are already written)."""
+    try:
+        fn(*args, **kwargs)
+    except Exception as e:  # noqa: BLE001
+        print(f"[WARN] figure {fn.__name__} failed: {e!r} (continuing)")
+        plt.close("all")
+
+
 def _vza_label(a):
     return f"{a:+.1f}°" if a else "0° (nadir)"
 
@@ -628,7 +637,11 @@ def fig_sparsification(tabs, focus, fdir, fc):
 
 
 def fig_ood(tables, datasets, ref, focus, groups, max_px, rng, fdir, fc):
-    use = [a for a in focus if any((d, a) in tables for d in datasets)]
+    avail = sorted({a for (d, a) in tables if d in datasets})
+    use = [a for a in focus if a in avail] or avail[:3]     # single-angle networks: their own angle
+    if not use:
+        print("[WARN] F5_ood_uncertainty: no dataset/angle predictions to plot; skipped")
+        return
     fig, ax = plt.subplots(2, len(use), figsize=(WIDTH, 4.0), constrained_layout=True, squeeze=False)
     for j, a in enumerate(use):
         names = [d for d in datasets if (d, a) in tables]

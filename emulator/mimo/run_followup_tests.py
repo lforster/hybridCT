@@ -332,7 +332,7 @@ def stage_inputs(C: Dict, force: bool) -> None:
         if np.isfinite(base) and np.isfinite(r["corr_rad_cot"]) and abs(r["corr_rad_cot"]) < abs(base) - P["min_corr_drop"]:
             f.append("radiance-COT decorrelated")
         if r["best_shift_px"] != 0 and r["corr_shifted"] > r["corr_same"] + 0.1:
-            f.append(f"shifted {r['best_shift_px']:+d} px")
+            f.append(f"shifted {int(r['best_shift_px']):+d} px")
         if np.isfinite(r["corr_mirror"]) and r["vza"] != 0 and r["corr_mirror"] > r["corr_same"] + 0.1:
             f.append("mirrored angle")
         if r["nan_frac"] > 0.01:
@@ -340,7 +340,12 @@ def stage_inputs(C: Dict, force: bool) -> None:
         if not r.get("cot_identical", True):
             f.append("target differs from reference")
         return "; ".join(f) or "ok"
-    g["flag"] = g.apply(flag, axis=1)
+    def safe_flag(r):
+        try:
+            return flag(r)
+        except Exception as e:  # one odd row must not lose the whole table
+            return f"flag error: {e!r}"
+    g["flag"] = g.apply(safe_flag, axis=1)
     os.makedirs(out, exist_ok=True)
     g.to_csv(f_geo, index=False)
     print(g[["dataset", "vza", "corr_same", "corr_rad_cot", "best_shift_px", "flag"]].round(3).to_string(index=False))
@@ -939,6 +944,34 @@ def _single_models(C):
     return rt, ms
 
 
+FRAME_KEYS = ("input_field", "target_field", "dx", "resolution", "tile_size", "angles")
+
+
+def _registration_frame(rt: Dict, singles: List[Dict]) -> Dict:
+    """Registration frame for an export without the multi-angle network.
+
+    export_representations.py takes missing frame keys (angles, tile size, fields) from the multi-angle
+    config, or else from the first model, which for a single-angle network is one angle only. Fill them
+    from the multi-angle config here; without one, use the union of the single networks' angles.
+    """
+    R = dict(rt.get("registration") or {})
+    multi = None
+    for m in rt.get("models", []):
+        if not missing(m["config"]):
+            mc = ryaml(m["config"])
+            if mc.get("multiview"):
+                multi = mc
+                break
+    if multi is None:
+        warn("registration: no multi-angle config; frame taken from the single-angle configs")
+        multi = dict(ryaml(singles[0]["config"]))
+        multi["angles"] = sorted({float(a) for m in singles for a in (ryaml(m["config"]).get("angles") or [])})
+    for k in FRAME_KEYS:
+        if k not in R and k in multi:
+            R[k] = multi[k]
+    return R
+
+
 def stage_registration_export(C: Dict, force: bool) -> None:
     P = C["registration"]
     if missing(C["reptax_yaml"]):
@@ -949,11 +982,12 @@ def stage_registration_export(C: Dict, force: bool) -> None:
     if not ms or not ds:
         warn("registration: no single-angle models or dataset; skipped")
         return
+    frame = _registration_frame(rt, ms)
     for h in P["heights_km"]:
         c = copy.deepcopy(rt)
         c.update(output_dir=_reg_dir(C, h), models=ms, controls={}, datasets=ds, layers=list(P["layers"]),
                  member_layers=[], geo_id={"layers": []})
-        c["registration"] = dict(c.get("registration") or {}, cloud_height_avg=float(h))
+        c["registration"] = dict(frame, cloud_height_avg=float(h))
         y = wyaml(c, os.path.join(C["output_dir"], "registration", "config", f"reptax_h{float(h):.2f}.yaml"))
         run([sys.executable, "export_representations.py", "-y", y] + (["--overwrite"] if force else []))
 

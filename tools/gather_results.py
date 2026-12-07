@@ -10,6 +10,10 @@ Copies results into one directory (and optionally a .tar.gz), keeping each run's
   <out>/compare/         output/compare_40m             C1..C5 tables, F_compare_vs_vza
   <out>/reptax/          output/reptax_40m/{analysis,meta,manifest.json}  summary F_rep_*/T_rep_*,
                          per-analysis CSVs, generated configs
+  <out>/n705v/           make_n705_variants.py: output/recalibration_40m_<base>v, uq_eval_40m_<base>v/*,
+                         compare_40m_<base>v (C1..C5, V_decision.csv), config/<base>_variants
+  <out>/followup/        run_followup_tests.py: output/followup_40m (T1..T6 tables and figures, diversity /
+                         bias UQ runs, bias compare, registration CKA, generated configs)
   <out>/logs/            logs/*.out (with --logs)
 
 Only result-type files are copied (csv tex json yaml txt md pdf png svg jpg); caches, bundles,
@@ -24,6 +28,7 @@ Usage (repository root, any environment with Python 3):
   python gather_results.py                       # -> results_40m_<YYYYmmdd_HHMM>/
   python gather_results.py --out ~/hct_results --tar --logs
   python gather_results.py --stages compare reptax --dry-run
+  python gather_results.py --stages n705v followup --tar --logs   # variant study + follow-up tests
 """
 from __future__ import annotations
 
@@ -50,10 +55,21 @@ STAGES = {
     "reptax": [(os.path.join(MIMO, "output", "reptax_40m", "analysis"), "analysis"),
                (os.path.join(MIMO, "output", "reptax_40m", "meta"), "meta"),
                (os.path.join(MIMO, "output", "reptax_40m", "manifest.json"), "")],
+    "n705v": [(os.path.join(MIMO, "output", "recalibration_40m_*v"), None),
+              (os.path.join(MIMO, "output", "uq_eval_40m_*v"), None),
+              (os.path.join(MIMO, "output", "compare_40m_*v"), None),
+              (os.path.join(MIMO, "config", "*_variants"), None)],
+    "followup": [(os.path.join(MIMO, "output", "followup_40m"), "")],
 }
 EXPECTED = {  # runs that should exist once the pipeline has finished (reported if missing)
     "uq": [f"{n}_{c}" for n in ("single", "multi") for c in ("raw", "cal")],
     "case": [f"uq_case_study_40m_{n}_cal_{m}" for n in ("single", "multi") for m in ("truthmask", "hullmask")],
+}
+EXPECTED_FILES = {  # key outputs (relative to the repo) reported in STATUS.md when missing
+    "n705v": [os.path.join(MIMO, "output", "compare_40m_n705v", "V_decision.csv")],
+    "followup": [os.path.join(MIMO, "output", "followup_40m", f) for f in (
+        "T1_inputs.csv", "T1_clear_sky.csv", "T2_ood_scores.csv", os.path.join("diversity", "T3_diversity.csv"),
+        os.path.join("bias", "T4_bias.csv"), "T5_3d_recal.csv", os.path.join("registration", "T6_registration_cka.csv"))],
 }
 KEEP = {".csv", ".tex", ".json", ".yaml", ".yml", ".txt", ".md", ".pdf", ".png", ".svg", ".jpg", ".jpeg"}
 FIG = {".pdf", ".png", ".svg", ".jpg", ".jpeg"}
@@ -119,6 +135,10 @@ def gather(args):
             if name not in st["runs"]:
                 st["missing"].append(name)
                 print(f"[WARN] {stage}: expected run {name} not found")
+        for f in EXPECTED_FILES.get(stage, []):
+            if not os.path.exists(os.path.join(args.repo, f)):
+                st["missing"].append(os.path.basename(f))
+                print(f"[WARN] {stage}: {f} not found (stage not run yet or failed)")
 
     if args.logs:
         st = status.setdefault("logs", {"found": 0, "copied": 0, "fig": 0, "tab": 0, "runs": [],
@@ -153,7 +173,8 @@ def gather(args):
                     f"{len(st['failed'])} |\n")
         failed = [p for st in status.values() for p in st["failed"]]
         if failed:
-            f.write("\n## Rep_Taxonomy units with failure markers\n\n" + "".join(f"- `{p}`\n" for p in failed))
+            f.write("\n## Failure markers (_FAILED.*)\n\n" + "".join(f"- `{p}`\n" for p in failed))
+        _headline_tables(f, out)
         figs = [r["dest"] for r in rows if r["copied"] and os.path.splitext(r["dest"])[1].lower() in FIG]
         if figs:
             f.write("\n## Figures\n\n" + "".join(f"- `{p}`\n" for p in figs))
@@ -165,6 +186,41 @@ def gather(args):
             t.add(out, arcname=os.path.basename(out))
         print(f"[gather] {tgz} ({os.path.getsize(tgz) / 2 ** 20:.1f} MB)")
     return 0
+
+
+def _headline_tables(f, out):
+    """Small previews of the decision tables in STATUS.md (needs pandas; skipped otherwise)."""
+    try:
+        import pandas as pd
+    except ImportError:
+        return
+    previews = [
+        ("n705 variants: calibrated CRPS by dataset (lower is better)", "n705v/compare_40m_n705v/V_decision.csv",
+         lambda d: d[d.variant.str.endswith("_cal")].pivot_table(index="variant", columns="dataset", values="CRPS")),
+        ("Follow-up T1: flagged views", "followup/T1_inputs.csv",
+         lambda d: d[d["flag"].astype(str) != "ok"][["dataset", "vza", "flag"]]),
+        ("Follow-up T2: OOD AUROC, feature distance vs epistemic std", "followup/T2_ood_scores.csv",
+         lambda d: d.pivot_table(index=["tag", "layer"], columns="dataset", values="auroc_feature")),
+        ("Follow-up T3: epistemic std ratio OOD / baseline", "followup/diversity/T3_diversity.csv",
+         lambda d: d.pivot_table(index="tag", columns="dataset", values="epi_ratio_to_ref")),
+        ("Follow-up T4: bias by variant", "followup/bias/T4_bias.csv",
+         lambda d: d.pivot_table(index="variant", columns="dataset", values="bias")),
+        ("Follow-up T5: 3-D 80% coverage before / after", "followup/T5_3d_recal.csv",
+         lambda d: d[[c for c in ("variant", "domain", "cov80_ens_before", "cov80_after", "CRPS_gauss_before",
+                                  "CRPS_after") if c in d]]),
+        ("Follow-up T6: CKA by registration height", "followup/registration/T6_registration_cka.csv",
+         lambda d: d.assign(pair=d.tag_a + "~" + d.tag_b).pivot_table(index=["layer", "pair"],
+                                                                     columns="height_km", values="linear_cka")),
+    ]
+    for title, rel, fn in previews:
+        p = os.path.join(out, rel)
+        if not os.path.exists(p):
+            continue
+        try:
+            t = fn(pd.read_csv(p))
+            f.write(f"\n## {title}\n\n`{rel}`\n\n```\n{t.round(3).to_string()[:6000]}\n```\n")
+        except Exception as e:  # a preview must never stop the gather
+            f.write(f"\n## {title}\n\npreview failed: {e!r}\n")
 
 
 def main():

@@ -66,10 +66,15 @@ def project2com(da, cloud_height_avg, dx):
         view = da.sel(vza=vza)
         idx, grid_new = get_projection_sortIndex(vza, cloud_height_avg, x_coord, dx)
         proj_shift = grid_new.min()
-        _data_proj = xr.DataArray(view.data[idx,:],
-                                  coords={"x": view.x.data+proj_shift, "y": view.y.data},
-                                  dims=(["x", "y"]))
-        data_proj[:,:,ivza] = _data_proj.interp(x=x_coord).data
+        # periodic linear interpolation: the domain is periodic in x, so the column at the seam
+        # interpolates across the boundary instead of becoming NaN (xarray interp did that)
+        src = view.data[idx, :]
+        n = src.shape[0]
+        step = float(x_coord[1] - x_coord[0]) if x_coord.size > 1 else float(dx)
+        f = np.mod((x_coord - (view.x.data[0] + proj_shift)) / step, n)
+        i = np.floor(f).astype(int) % n
+        w = (f - np.floor(f))[:, None]
+        data_proj[:,:,ivza] = (1.0 - w) * src[i] + w * src[(i + 1) % n]
     # create a copy of da but use projected data
     da_proj = da.copy(data=data_proj)
     return da_proj
@@ -107,20 +112,23 @@ def wrap_around(dim_slice, data, dx=0.02, dim="x"):
     Returns:
         xarray.DataArray or xarray.Dataset: The wrapped dataset.
     """
-    dim_max = data[dim].data.max()
-    dim_min = data[dim].data.min()
+    coord = data[dim].data
+    dim_max = coord.max()
+    dim_min = coord.min()
     start = dim_slice.start
     stop = dim_slice.stop
-    if start < dim_min:
-        idx, ival = get_closest_index(dim_min - start, data[dim].data, dx)
-        # move columns to beginning of field in negative x-direction
-        return data.roll(x=idx, roll_coords=False).sel(**{dim: slice(dim_min, stop-start)})
-    elif stop > dim_max:
-        idx, ival = get_closest_index(dim_max-start, data[dim].data, dx)
-        # move columns to beginning of field in negative x-direction
-        return data.roll(x=idx, roll_coords=False).sel(**{dim: slice(0, stop-start)})
-    else:
+    if start >= dim_min and stop <= dim_max:
         return data.sel(**{dim: dim_slice})
+    # Window crosses a periodic boundary: take the wrapped columns and label them with the
+    # unwrapped coordinates of the requested window, so callers can interpolate at the
+    # nadir-view x grid. (The old stop > dim_max branch relabelled the window from 0, which
+    # left every off-nadir view NaN for clouds near the high-x edge.)
+    step = float(coord[1] - coord[0]) if coord.size > 1 else float(dx)
+    i0 = int(np.ceil((start - coord[0]) / step - 1e-6))
+    i1 = int(np.floor((stop - coord[0]) / step + 1e-6))
+    k = np.arange(i0, i1 + 1)
+    out = data.isel(**{dim: k % coord.size})
+    return out.assign_coords(**{dim: coord[0] + k * step})
 
 def get_cos_projection(vza, dx, x_center, _data, offset=0):
     """Apply cosine projection based on the viewing zenith angle (VZA).

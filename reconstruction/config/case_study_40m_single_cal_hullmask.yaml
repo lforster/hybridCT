@@ -46,6 +46,8 @@ mask:                            # mask uncertainty: one visual hull per Monte C
   min_views: 8                   # keep a voxel if cloudy in >= 8 of 9 views (one-view tolerance)
   dilation: 1                    # 1-voxel safety margin (SART can only remove, not add, support)
   geometry_check: true           # verify the carving geometry against custom_radon
+  fallback_min_views: [7, 6]     # only if the hull is empty: relax to 7, then 6 of 9 views (logged)
+  fallback_dilation: 2           # dilation used with the fallback min_views
 
 surface:
   iso_level: null                # km^-1; null = iso_quantile of in-cloud true extinction

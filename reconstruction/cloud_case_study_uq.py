@@ -101,7 +101,10 @@ DEFAULTS = {
     # Monte Carlo sample (mask uncertainty propagates to 3-D); hull_truecot: hull from the true COT
     # views (error of the carving itself, without emulator error).
     "mask": {"mode": "truth", "cot_threshold": 1.0, "min_views": None, "dilation": 0,
-             "geometry_check": True},
+             "geometry_check": True,
+             # used only if the hull is empty: try these min_views in order (each with
+             # fallback_dilation if set, else dilation); [] = fail as before
+             "fallback_min_views": [], "fallback_dilation": None},
     "surface": {"iso_level": None, "iso_quantile": 0.2, "std_iso_quantile": 0.8,
                 "step_size": 1, "elev": 22, "azim": -58, "plotly_html": True},
     "figure_formats": ["png", "pdf"],
@@ -635,7 +638,12 @@ def plot_3d_calibration(diag, out_fig, fmts):
     K = next(iter(diag.values()))["K"]
     ax[1].axhline(1 / (K + 1), color="k", lw=0.8)
     ax[1].set(xlabel="rank of reference in ensemble", title="Rank histogram")
-    hi = max(max(d["ss"]["rmv"].max(), d["ss"]["rmse"].max()) for d in diag.values())
+    vals = [np.concatenate([np.ravel(d["ss"]["rmv"]), np.ravel(d["ss"]["rmse"])]) for d in diag.values()]
+    vals = np.concatenate(vals) if vals else np.array([])
+    vals = vals[np.isfinite(vals)]
+    if not vals.size:   # e.g. no voxels pass the spread-skill binning
+        print("[WARN] C8 spread-skill panel: no finite bins; diagonal omitted")
+    hi = float(vals.max()) if vals.size else 1.0
     ax[2].plot([0, hi], [0, hi], color="0.6", lw=0.8)
     ax[2].set(xlabel=f"RMV ensemble std [{EXT_UNIT}]", ylabel=f"RMSE [{EXT_UNIT}]", title="Spread-skill")
     save_fig(fig, out_fig, "C8_voxel_calibration", fmts)
@@ -994,6 +1002,18 @@ def main(cfg):
         tco = detector_coords(M, angles, sign)
         hull_fn = lambda sn: visual_hull(sn, tco, mk["cot_threshold"], mk.get("min_views"), mk.get("dilation", 0))
         h_mean, h_true = hull_fn(sino_mean), hull_fn(sino_true)
+        if not h_mean.any() or not h_true.any():
+            fb_dil = mk.get("fallback_dilation")
+            for mv in [int(v) for v in (mk.get("fallback_min_views") or []) if 1 <= int(v) <= len(angles)]:
+                dil = int(mk.get("dilation", 0) if fb_dil is None else fb_dil)
+                h_mean = visual_hull(sino_mean, tco, mk["cot_threshold"], mv, dil)
+                h_true = visual_hull(sino_true, tco, mk["cot_threshold"], mv, dil)
+                if h_mean.any() and h_true.any():
+                    print(f"[WARN] visual hull empty with min_views={mk.get('min_views') or len(angles)}, "
+                          f"dilation={mk.get('dilation', 0)}; using fallback min_views={mv}, dilation={dil}")
+                    mk = cfg["mask"] = dict(mk, min_views=mv, dilation=dil, fallback_used=True)
+                    hull_fn = lambda sn: visual_hull(sn, tco, mk["cot_threshold"], mk["min_views"], mk["dilation"])
+                    break
         if not h_mean.any() or not h_true.any():
             raise ValueError("visual hull is empty: lower mask.cot_threshold, set mask.min_views below the "
                              "number of views, or add mask.dilation (the views may not be ray-consistent)")

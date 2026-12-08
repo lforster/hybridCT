@@ -140,7 +140,16 @@ def stage_promote(C, force):
     if missing(vfile):
         warn(f"promote: {vfile} not found (run make_n705_variants.py --stage setup); skipped")
         return
-    src = ryaml(vfile).get("variants", {}).get(P["variant"])
+    variants = ryaml(vfile).get("variants", {})
+    tag = P["variant"]
+    if tag not in variants:
+        for suf in ("_cal", "_raw"):   # decision-table product names carry a UQ-kind suffix
+            if tag.endswith(suf) and tag[: -len(suf)] in variants:
+                warn(f"promote: {tag} is a product name; promoting variant {tag[: -len(suf)]}")
+                tag = tag[: -len(suf)]
+                break
+    P = dict(P, variant=tag)
+    src = variants.get(tag)
     if not src or missing(src):
         warn(f"promote: variant {P['variant']} has no config ({src}); skipped")
         return

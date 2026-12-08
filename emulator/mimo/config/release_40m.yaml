@@ -5,7 +5,7 @@ followup_yaml: config/followup_40m.yaml      # T1 input check and the reptax bun
 
 promote:                                     # step 1
   base: n705
-  variant: n705_clamp_cal                    # clamped output + recalibration (CRPS 1.2-1.6 vs 23-41 raw)
+  variant: n705_clamp                        # tag from config/n705_variants/variants.yaml; recal stage adds the _cal product
   deployed_config: config/deployed_40m/config_n705_mimo_evaluate.yaml
 
 exclude_datasets: [AOD0_WIND20]              # step 4: broken off-nadir radiances; regeneration needs new RT runs

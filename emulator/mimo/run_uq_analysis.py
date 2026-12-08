@@ -356,6 +356,12 @@ def analyze(cfg: Dict[str, Any]):
               "(inputs missing, or run --stage predict)")
         return None
     base = [r for r in recs if float(r["noise"]) == 0.0]
+    cfg_ds = {d["name"] for d in cfg.get("datasets", [])}
+    if cfg_ds:   # caches from datasets removed from the yaml (e.g. excluded ones) are ignored
+        extra = sorted({r["dataset"] for r in base} - cfg_ds - {"test_split"})
+        if extra:
+            print(f"[WARN] ignoring cached predictions for datasets not in the config: {', '.join(extra)}")
+        base = [r for r in base if r["dataset"] in cfg_ds or r["dataset"] == "test_split"]
     angles = sorted({float(r["angle"]) for r in base})
     colors = _angle_colors(angles)
     datasets = [d["name"] for d in cfg.get("datasets", [])] or sorted({r["dataset"] for r in base})

@@ -1,0 +1,35 @@
+# investigate_view_failures.py: single-angle view failures of the deployed 40 m product.
+# Paths relative to emulator/mimo. Missing caches / files / checkpoints are skipped with a warning.
+output_dir: output/investigate_40m
+uq_config: config/uq_eval_40m_single_cal.yaml     # dataset file paths and y regions
+uq_dirs:
+  single_raw: output/uq_eval_40m/single_raw
+  single_cal: output/uq_eval_40m/single_cal
+  multi_cal: output/uq_eval_40m/multi_cal
+leaderboard_dir: output/deploy_40m                 # leaderboard_<tag>.csv from select_and_deploy.py
+cloud_threshold: 0.05     # footprint (truth or mean >= 0.05), same as the C1/C2 cloudy subset
+mask_threshold: 1.0       # true COT separating clear / cloudy for regimes and swaps
+mask_dilation: 3          # px added to the cloudy mask (3-D edge radiance stays with the cloud)
+max_pixels: 400000
+top_k: 5                  # sweep trials re-evaluated per case
+device: auto
+seed: 0
+cases:
+- name: n60_AOD0_WIND05
+  tag: n60
+  model_config: config/deployed_40m/config_n60_mimo_evaluate.yaml
+  vza: -60.0
+  dataset: AOD0_WIND05            # same 10.5 h cloud field as the control: paired comparison
+  control_dataset: baseline_10.5h
+  neighbour_vza: [-70.5, -45.6]
+  context_vza: [-70.5, -60.0, -45.6, -26.1, 0.0, 26.1, 45.6, 60.0, 70.5]
+  perturbations: [none, swap_clear, swap_cloudy, offset_p5, quantile_match, clip_train]
+- name: n705_test30h
+  tag: n705
+  model_config: config/deployed_40m/config_n705_mimo_evaluate.yaml   # promoted n705_clamp
+  vza: -70.5
+  dataset: test_30h               # different scene: unpaired comparison
+  control_dataset: baseline_10.5h
+  neighbour_vza: [-60.0]
+  context_vza: [-70.5, -60.0, -45.6, -26.1, 0.0, 26.1, 45.6, 60.0, 70.5]
+  perturbations: [none, clip_train, quantile_match, offset_p5]

@@ -65,6 +65,7 @@ STAGES = {
                   (os.path.join(MIMO, "config", "deployed_40m_div"), "eval_configs")],
     "release": [(os.path.join(MIMO, "output", "release_40m"), ""),
                 (os.path.join(MIMO, "output", "compare_40m"), "compare_40m")],
+    "investigate": [(os.path.join(MIMO, "output", "investigate_40m"), "")],
 }
 EXPECTED = {  # runs that should exist once the pipeline has finished (reported if missing)
     "uq": [f"{n}_{c}" for n in ("single", "multi") for c in ("raw", "cal")],
@@ -80,6 +81,7 @@ EXPECTED_FILES = {  # key outputs (relative to the repo) reported in STATUS.md w
     "release": [os.path.join(MIMO, "output", "release_40m", f) for f in (
         "RELEASE_STATUS.md", "R2_test30h_inputs.csv", "R3_clouds.csv", "R3_3d_loco_summary.csv",
         "R4_ood_diagnosis_summary.csv")],
+    "investigate": [os.path.join(MIMO, "output", "investigate_40m", "INVESTIGATE_STATUS.md")],
 }
 KEEP = {".csv", ".tex", ".json", ".yaml", ".yml", ".txt", ".md", ".pdf", ".png", ".svg", ".jpg", ".jpeg"}
 FIG = {".pdf", ".png", ".svg", ".jpg", ".jpeg"}

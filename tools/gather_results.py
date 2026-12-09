@@ -14,6 +14,8 @@ Copies results into one directory (and optionally a .tar.gz), keeping each run's
                          compare_40m_<base>v (C1..C5, V_decision.csv), config/<base>_variants
   <out>/followup/        run_followup_tests.py: output/followup_40m (T1..T6 tables and figures, diversity /
                          bias UQ runs, bias compare, registration CKA, generated configs)
+  <out>/binned/<variant>/ run_uq_binned_reliability.py: output/uq_eval_40m/<variant>/binned_reliability
+                         (T7..T10, F11..F13, examples/, BINNED_STATUS.md)
   <out>/logs/            logs/*.out (with --logs)
 
 Only result-type files are copied (csv tex json yaml txt md pdf png svg jpg); caches, bundles,
@@ -30,6 +32,7 @@ Usage (repository root, any environment with Python 3):
   python gather_results.py --stages compare reptax --dry-run
   python gather_results.py --stages n705v followup --tar --logs   # variant study + follow-up tests
   python gather_results.py --stages release case diversity --tar --logs   # release prep + diversity demo
+  python gather_results.py --stages binned --tar --logs   # binned error-uncertainty reliability
 """
 from __future__ import annotations
 
@@ -66,6 +69,8 @@ STAGES = {
     "release": [(os.path.join(MIMO, "output", "release_40m"), ""),
                 (os.path.join(MIMO, "output", "compare_40m"), "compare_40m")],
     "investigate": [(os.path.join(MIMO, "output", "investigate_40m"), "")],
+    "binned": [(os.path.join(MIMO, "output", "uq_eval_40m", f"{n}_{c}", "binned_reliability"), f"{n}_{c}")
+               for n in ("single", "multi") for c in ("raw", "cal")],
 }
 EXPECTED = {  # runs that should exist once the pipeline has finished (reported if missing)
     "uq": [f"{n}_{c}" for n in ("single", "multi") for c in ("raw", "cal")],
@@ -82,6 +87,8 @@ EXPECTED_FILES = {  # key outputs (relative to the repo) reported in STATUS.md w
         "RELEASE_STATUS.md", "R2_test30h_inputs.csv", "R3_clouds.csv", "R3_3d_loco_summary.csv",
         "R4_ood_diagnosis_summary.csv")],
     "investigate": [os.path.join(MIMO, "output", "investigate_40m", "INVESTIGATE_STATUS.md")],
+    "binned": [os.path.join(MIMO, "output", "uq_eval_40m", f"{n}_cal", "binned_reliability", "BINNED_STATUS.md")
+               for n in ("single", "multi")],
 }
 KEEP = {".csv", ".tex", ".json", ".yaml", ".yml", ".txt", ".md", ".pdf", ".png", ".svg", ".jpg", ".jpeg"}
 FIG = {".pdf", ".png", ".svg", ".jpg", ".jpeg"}

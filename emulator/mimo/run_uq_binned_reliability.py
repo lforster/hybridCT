@@ -127,7 +127,7 @@ def build_tasks(yamls: List[str], datasets: List[str] | None) -> List[Dict[str, 
         cfg = read_yaml(y)
         cfg.setdefault("cache_dir", os.path.join(cfg["output_dir"], "cache"))
         if not os.path.isdir(cfg["cache_dir"]):
-            print(f"[WARN] skip config {y}: no cache dir {cfg['cache_dir']} (run run_uq_analysis.py --stage predict)")
+            print(f"[WARN] skip config {y}: no cache dir {os.path.abspath(cfg['cache_dir'])} (run run_uq_analysis.py --stage predict)")
             continue
         cfg_ds = [d["name"] for d in cfg.get("datasets", [])]
         want = [d for d in (datasets or cfg_ds) if d in cfg_ds or not cfg_ds]
@@ -352,6 +352,30 @@ def _load_parts(cfg):
     return parts
 
 
+def _write_empty_status(y, cfg):
+    """No parts: write BINNED_STATUS.md with the likely cause so gather_results.py reports it."""
+    out = os.path.join(cfg["output_dir"], SUBDIR)
+    cache = cfg.get("cache_dir", os.path.join(cfg["output_dir"], "cache"))
+    files = sorted(glob.glob(os.path.join(cache, "*.npz"))) if os.path.isdir(cache) else []
+    n0 = sum(1 for f in files if "__noise0.000" in os.path.basename(f))
+    if not os.path.isdir(cache):
+        why = (f"cache dir {os.path.abspath(cache)} does not exist; run run_uq_analysis.py -y {y} "
+               "--stage predict (or set cache_dir in the config if the caches live elsewhere)")
+    elif not files:
+        why = f"cache dir {os.path.abspath(cache)} has no .npz files; rerun run_uq_analysis.py --stage predict"
+    elif not n0:
+        why = f"{len(files)} cache file(s) in {os.path.abspath(cache)} but none at noise 0"
+    else:
+        why = (f"{n0} noise-0 cache file(s) found but no parts: the bins stage did not run or every task "
+               "failed; check the [bins] lines in the SLURM logs, then rerun --stage bins")
+    print(f"[WARN] {os.path.basename(y)}: no parts; {why}")
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "BINNED_STATUS.md"), "w") as f:
+        f.write(f"# Binned reliability: {os.path.basename(y)}\n\nNO RESULTS. {why}\n\n"
+                f"- config: {os.path.abspath(y)}\n- output_dir: {os.path.abspath(cfg['output_dir'])}\n"
+                f"- cache files: {len(files)} (noise 0: {n0})\n")
+
+
 def summarize(yamls, args):
     plt.rcParams.update(STYLE)
     for y in yamls:
@@ -361,7 +385,7 @@ def summarize(yamls, args):
         cfg = read_yaml(y)
         parts = _load_parts(cfg)
         if not parts:
-            print(f"[WARN] {os.path.basename(y)}: no parts; run --stage bins first")
+            _write_empty_status(y, cfg)
             continue
         out = os.path.join(cfg["output_dir"], SUBDIR)
         t7 = pd.DataFrame([r for p in parts for r in p["bins_1d"]])

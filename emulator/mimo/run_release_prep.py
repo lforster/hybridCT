@@ -32,6 +32,7 @@ held-out clouds share the 30 h scene), Cox-Munk glint geometry (solar / camera a
 from __future__ import annotations
 
 import argparse
+import json
 import filecmp
 import glob
 import os
@@ -277,9 +278,14 @@ def stage_clouds(C, force):
             c = dict(cfg, cloud_index=ci, output_dir=cfg["output_dir"] + f"_cloud{ci:03d}")
             c["uq"] = dict(cfg.get("uq", {}), n_samples=int(P["n_samples"]))
             c["angle_attribution"] = dict(cfg.get("angle_attribution", {}), enabled=bool(P["angle_attribution"]))
-            wyaml(c, os.path.join(REC, "config", "release", f"case_{label}_cloud{ci:03d}.yaml"),
+            wyaml(c, _release_case_yaml(C, label, ci),
                   f"# held-out cloud {ci} for the 3-D recalibration test (run_release_prep.py)")
     print(t[t.role != ""].to_string(index=False))
+
+
+def _release_case_yaml(C, label, ci) -> str:
+    """Per-cloud case config; ``release_case_dir`` keeps parallel runs (e.g. the in-cloud fit) apart."""
+    return os.path.join(REC, "config", C.get("release_case_dir") or "release", f"case_{label}_cloud{ci:03d}.yaml")
 
 
 def _chosen(C) -> List[int]:
@@ -311,7 +317,7 @@ def stage_cases(C, force, group: Optional[str] = None, task: Optional[int] = Non
                 warn(f"cases: task {i} has no held-out cloud (stage clouds found {len(chosen)}); nothing to do")
                 continue
             for l in labels:
-                y = os.path.join(REC, "config", "release", f"case_{l}_cloud{chosen[i]:03d}.yaml")
+                y = _release_case_yaml(C, l, chosen[i])
                 if missing(y):
                     warn(f"cases: {y} not found (run stage clouds); skipped")
                     continue
@@ -380,6 +386,65 @@ def _boot_auroc(neg, pos, gneg, gpos, n_boot, rng):
     return float(np.nanpercentile(vals, 2.5)), float(np.nanpercentile(vals, 97.5))
 
 
+def _calib_json(cfg_path, use_calibration_file=True):
+    """calibration dict of a deployed model config (None, with a warning, if missing)."""
+    if missing(cfg_path):
+        return None
+    mc = ryaml(cfg_path)
+    p = (mc.get("calibration_file") if use_calibration_file else None) or os.path.join(mc["model_dir"], "calibration.json")
+    if missing(p):
+        warn(f"ood_diagnosis: calibration file {p} (from {cfg_path}) not found")
+        return None
+    with open(p) as fh:
+        return json.load(fh)
+
+
+def calib_ratios(old, new) -> Dict[str, Dict[str, float]]:
+    """Per-view factors that turn bundle targets exported with ``old`` into ``new``:
+    ale_std scales with t_scale and epi_std with t_spread (two-parameter transform, member mean unchanged)."""
+    out = {}
+    for ak, p_new in (new.get("angles") or {}).items():
+        p_old = (old.get("angles") or {}).get(ak, {"t_scale": 1.0, "t_spread": 1.0})
+        out[ak] = {"ale_std": float(p_new.get("t_scale", 1.0)) / max(float(p_old.get("t_scale", 1.0)), 1e-12),
+                   "epi_std": float(p_new.get("t_spread", 1.0)) / max(float(p_old.get("t_spread", 1.0)), 1e-12)}
+    return out
+
+
+def rescale_bundle(B, ratios) -> Dict[str, np.ndarray]:
+    """Copy of a bundle with target__{ale,epi}_std_v<ak> multiplied by the per-view ratios (abs_err unchanged)."""
+    B = dict(B)
+    for ak, r in ratios.items():
+        for nm in ("ale_std", "epi_std"):
+            k = f"target__{nm}_v{ak}"
+            if k in B:
+                B[k] = np.asarray(B[k], dtype=np.float64) * r[nm]
+    return B
+
+
+def _ood_rescalers(P, tags):
+    """{bundle tag: ratios} from ood_diagnosis.rescale_calibration {from_configs, to_configs}; tags whose
+    calibration files are missing are dropped (with a warning) so no mixed-calibration result is written."""
+    rc = P.get("rescale_calibration")
+    if not rc:
+        return None
+    out = {}
+    for tag in tags:
+        base = tag
+        for suf in ("_cal", "_raw"):
+            if base.endswith(suf):
+                base = base[: -len(suf)]
+        src = os.path.join(rc["from_configs"], f"config_{base}_mimo_evaluate.yaml")
+        dst = os.path.join(rc["to_configs"], f"config_{base}_mimo_evaluate.yaml")
+        old, new = _calib_json(src), _calib_json(dst)
+        if old is None or new is None:
+            warn(f"ood_diagnosis: cannot rescale {tag} ({src} -> {dst}); tag skipped")
+            continue
+        out[tag] = calib_ratios(old, new)
+        print(f"[ood_diagnosis] {tag}: rescaled to {dst}: " + ", ".join(
+            f"{ak} ale x{r['ale_std']:.2f} epi x{r['epi_std']:.2f}" for ak, r in sorted(out[tag].items())))
+    return out
+
+
 def stage_ood_diagnosis(C, force):
     P = C["ood_diagnosis"]
     f = out_path(C, "R4_ood_diagnosis.csv")
@@ -394,6 +459,10 @@ def stage_ood_diagnosis(C, force):
     if not tags:
         warn(f"ood_diagnosis: no bundles in {bdir} (run the reptax export); skipped")
         return
+    resc = _ood_rescalers(P, tags)
+    if resc is not None:
+        tags = [t for t in tags if t in resc]
+    load = (lambda p, tg: rescale_bundle(F.load_bundle(p), resc[tg])) if resc is not None else (lambda p, tg: F.load_bundle(p))
     rng = np.random.default_rng(int(P["seed"]))
     rows = []
     for tag in tags:
@@ -401,7 +470,7 @@ def stage_ood_diagnosis(C, force):
         if missing(fref):
             warn(f"ood_diagnosis: {fref} missing; {tag} skipped")
             continue
-        B0 = F.load_bundle(fref)
+        B0 = load(fref, tag)
         g0 = np.asarray(B0["groups"]).astype(str)
         fit = F._half_split(g0)
         for layer in P["layers"]:
@@ -425,7 +494,7 @@ def stage_ood_diagnosis(C, force):
             for fo in sorted(glob.glob(os.path.join(bdir, tag, "*.npz"))):
                 if fo == fref:
                     continue
-                B = F.load_bundle(fo)
+                B = load(fo, tag)
                 if k not in B:
                     continue
                 X = B[k].astype(np.float64)

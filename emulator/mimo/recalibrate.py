@@ -13,21 +13,22 @@ Transform of the S-member Laplace (Gaussian) mixture, per view angle:
     loc_s'   = m + t_spread * (loc_s - m),    m = mean_s loc_s     (epistemic spread)
     scale_s' = t_scale * scale_s                                   (aleatoric width)
 
-``method: scale_only`` fits t_scale (t_spread = 1); ``two_param`` fits both. Two optional
-location corrections (for a systematic bias, e.g. the multi-angle network) add one parameter:
-
-    two_param_shift:  loc_s'' = loc_s' + shift          (additive, COT units)
-    two_param_gain:   loc_s'' = gain * loc_s'           (multiplicative; scale_s' also x gain)
-
-The parameters
+``method: scale_only`` fits t_scale (t_spread = 1); ``two_param`` fits both. The parameters
 minimise the exact mixture NLL (a strictly proper score, so the mean is unchanged and no
 coverage level is targeted) on the calibration region, optimised in log space with L-BFGS-B
 (bounds +/- 3, i.e. factors 0.05 - 20).
 
 Data: ``fit_dataset`` (default 10.5 h scene, y in [0.5, 1]: never used in training or model
 selection) and ``check_dataset`` (10.5 h, y in [0, 0.5]: the validation half, an
-independent spatial check of the fitted transform). Cloudy pixels (truth or prediction
->= cloud_threshold), randomly subsampled to ``max_pixels``.
+independent spatial check of the fitted transform). Pixels used for the fit and the check are
+selected by ``cloud_mask`` and randomly subsampled to ``max_pixels``:
+
+    cloud_mask: union   truth or prediction >= cloud_threshold (default; the original fit)
+    cloud_mask: true    truth >= cloud_threshold (in-cloud pixels; excludes clear-sky false
+                        positives, which dominate the union set at most single-angle views)
+
+Write the in-cloud fit to a separate file (``calibration_file`` per model, e.g. via the configs of
+make_incloud_configs.py) so the union-mask calibration.json stays available.
 
 Writes per model ``calibration.json`` ({"method", "angles": {"+26.1": {"t_scale", "t_spread"}}})
 to ``calibration_file`` (default <model_dir>/calibration.json), read by mimo_inference with
@@ -61,50 +62,58 @@ from emulator.mimo.run_uq_analysis import STYLE, WIDTH, save_fig, to_latex  # no
 LEVELS = np.round(np.linspace(0.05, 0.95, 19), 2)
 
 
-METHODS = ("scale_only", "two_param", "two_param_shift", "two_param_gain")
-
-
-def transform(loc, scale, ts, te, gain=1.0, shift=0.0):
+def transform(loc, scale, ts, te):
     m = loc.mean(-1, keepdims=True)
-    return gain * (m + te * (loc - m)) + shift, abs(gain) * ts * scale
+    return m + te * (loc - m), ts * scale
 
 
-def _unpack(p, method, y_sd):
-    ts = float(np.exp(p[0]))
-    te = float(np.exp(p[1])) if method != "scale_only" else 1.0
-    gain = float(np.exp(p[2])) if method == "two_param_gain" else 1.0
-    shift = float(p[2] * y_sd) if method == "two_param_shift" else 0.0
-    return ts, te, gain, shift
+CLOUD_MASKS = ("union", "true")
 
 
-def pixels(out, c, thr, max_px, rng):
+def norm_mask(v) -> str:
+    """'union' | 'true' (YAML may give a boolean true for the latter)."""
+    if v is True or str(v).lower() in ("true", "true_cot", "truth"):
+        return "true"
+    if v is None or v is False or str(v).lower() in ("union", "false"):
+        return "union"
+    raise ValueError(f"cloud_mask must be one of {CLOUD_MASKS}, got {v!r}")
+
+
+def select_mask(y, mean, thr, mask="union"):
+    """Boolean pixel mask used for the fit: union (truth or prediction >= thr) or true (truth >= thr)."""
+    ok = np.isfinite(y) & np.isfinite(mean)
+    if norm_mask(mask) == "true":
+        return ok & (y >= thr)
+    return ok & ((y >= thr) | (mean >= thr))
+
+
+def pixels(out, c, thr, max_px, rng, mask="union"):
     y = out["tau_true"][..., c].reshape(-1).astype(np.float64)
     loc = out["loc"][..., c, :].reshape(y.size, -1).astype(np.float64)
     scale = np.maximum(out["scale"][..., c, :].reshape(loc.shape).astype(np.float64), 1e-6)
-    sel = np.flatnonzero(((y >= thr) | (loc.mean(-1) >= thr)) & np.isfinite(y) & np.isfinite(loc).all(-1))
+    fin = np.isfinite(loc).all(-1)
+    sel = np.flatnonzero(select_mask(y, np.where(fin, loc.mean(-1), np.nan), thr, mask) & fin)
     if max_px and sel.size > max_px:
         sel = np.sort(rng.choice(sel, max_px, replace=False))
     return y[sel], loc[sel], scale[sel]
 
 
 def fit(y, loc, scale, family, method, bound=3.0):
-    """Returns (t_scale, t_spread, nll_after, nll_before, at_bound, gain, shift)."""
-    if method not in METHODS:
-        raise ValueError(f"unknown recalibration method {method!r} (choose from {METHODS})")
-    y_sd = float(np.std(y)) or 1.0           # shift is optimised in units of std(y)
-
     def obj(p):
-        l2, s2 = transform(loc, scale, *_unpack(p, method, y_sd))
+        ts = np.exp(p[0])
+        te = np.exp(p[1]) if method == "two_param" else 1.0
+        l2, s2 = transform(loc, scale, ts, te)
         return float(U.nll(y, l2, s2, family).mean())
-    n = {"scale_only": 1, "two_param": 2}.get(method, 3)
+    n = 2 if method == "two_param" else 1
     best = None
     for x0 in ([0.0] * n, [0.5] * n, [-0.5] * n):
         r = minimize(obj, np.array(x0), method="L-BFGS-B", bounds=[(-bound, bound)] * n)
         if best is None or r.fun < best.fun:
             best = r
-    ts, te, gain, shift = _unpack(best.x, method, y_sd)
+    ts = float(np.exp(best.x[0]))
+    te = float(np.exp(best.x[1])) if method == "two_param" else 1.0
     at_bound = bool(np.any(np.abs(best.x) > bound - 1e-3))
-    return ts, te, float(best.fun), obj(np.zeros(n)), at_bound, gain, shift
+    return ts, te, float(best.fun), obj(np.zeros(n)), at_bound
 
 
 def scores(y, loc, scale, family):
@@ -115,8 +124,8 @@ def scores(y, loc, scale, family):
             "CRPS": float(U.crps(y, loc, scale, family).mean()), "curve": cen}
 
 
-def _existing_ok(path: str, fd: Dict[str, Any], method: str) -> bool:
-    """calibration.json exists and was fitted with this fit dataset and method."""
+def _existing_ok(path: str, fd: Dict[str, Any], method: str, mask: str = "union") -> bool:
+    """calibration.json exists and was fitted with this fit dataset, method and cloud mask."""
     if not os.path.exists(path):
         return False
     try:
@@ -124,7 +133,8 @@ def _existing_ok(path: str, fd: Dict[str, Any], method: str) -> bool:
     except (OSError, ValueError):
         return False
     same = (c.get("method") == method and (c.get("fitted_on") or {}).get("input_fname") == fd.get("input_fname")
-            and (c.get("fitted_on") or {}).get("region") == fd.get("region"))
+            and (c.get("fitted_on") or {}).get("region") == fd.get("region")
+            and norm_mask(c.get("cloud_mask", "union")) == mask)
     if not same:
         print(f"[recalibrate] {path}: fitted with other settings; refitting")
     return bool(same and c.get("angles"))
@@ -168,6 +178,8 @@ def main():
     method = cfg.get("method", "two_param")
     thr = cfg.get("cloud_threshold", 0.05)
     max_px = cfg.get("max_pixels", 500_000)
+    mask = norm_mask(cfg.get("cloud_mask", "union"))
+    print(f"[recalibrate] cloud_mask={mask} (cloud_threshold={thr}); method={method}")
     fd, cd = cfg["fit_dataset"], cfg.get("check_dataset")
     miss = missing_files(fd["input_fname"], fd["target_fname"])
     if miss:
@@ -188,7 +200,7 @@ def main():
             continue
         mcfg = read_yaml(m["config"])
         mcfg.update(m.get("overrides", {}))
-        if a.skip_existing and _existing_ok(mcfg.get("calibration_file") or calibration_path(mcfg), fd, method):
+        if a.skip_existing and _existing_ok(mcfg.get("calibration_file") or calibration_path(mcfg), fd, method, mask):
             print(f"[recalibrate] {tag}: calibration.json exists (same fit dataset/method); kept")
             kept.append(tag)
             continue
@@ -204,30 +216,30 @@ def main():
             warn_skip(f"{tag}", e); skipped.append(tag)
             continue
         fam = o_fit["family"]
-        calib = {"method": method, "family": fam, "fitted_on": fd, "cloud_threshold": thr,
+        calib = {"method": method, "family": fam, "fitted_on": fd, "cloud_threshold": thr, "cloud_mask": mask,
                  "created": datetime.now().isoformat(timespec="seconds"), "angles": {}}
         for c, ang in enumerate(o_fit["angles"]):
-            y, loc, scale = pixels(o_fit, c, thr, max_px, rng)
-            ts, te, nll_after, nll_before, at_b, gain, shift = fit(y, loc, scale, fam, method)
-            calib["angles"][angle_key(ang)] = {"t_scale": ts, "t_spread": te,
-                                               **({"gain": gain} if method == "two_param_gain" else {}),
-                                               **({"shift": shift} if method == "two_param_shift" else {})}
-            row = {"group": group, "network": tag, "vza": float(ang), "method": method, "t_scale": ts, "t_spread": te,
-                   "gain": gain, "shift": shift, "bias_fit_before": float(loc.mean(-1).mean() - y.mean()),
+            y, loc, scale = pixels(o_fit, c, thr, max_px, rng, mask)
+            if y.size < int(cfg.get("min_pixels", 100)):
+                print(f"[WARN] {tag} vza {ang:+.1f}: only {y.size} fit pixels with cloud_mask={mask}; "
+                      "identity transform written (t_scale = t_spread = 1)")
+                ts, te, nll_after, nll_before, at_b = 1.0, 1.0, float("nan"), float("nan"), False
+            else:
+                ts, te, nll_after, nll_before, at_b = fit(y, loc, scale, fam, method)
+            calib["angles"][angle_key(ang)] = {"t_scale": ts, "t_spread": te}
+            row = {"group": group, "network": tag, "vza": float(ang), "method": method, "cloud_mask": mask, "t_scale": ts, "t_spread": te,
                    "N_fit": int(y.size), "NLL_fit_before": nll_before, "NLL_fit_after": nll_after,
                    "at_bound": at_b}
             if o_chk is not None:
-                yc, lc, sc = pixels(o_chk, c, thr, max_px, rng)
+                yc, lc, sc = pixels(o_chk, c, thr, max_px, rng, mask)
                 b = scores(yc, lc, sc, fam)
-                l2, s2 = transform(lc, sc, ts, te, gain, shift)
-                row["bias_check_before"] = float(lc.mean(-1).mean() - yc.mean())
-                row["bias_check_after"] = float(l2.mean(-1).mean() - yc.mean())
+                l2, s2 = transform(lc, sc, ts, te)
                 af = scores(yc, l2, s2, fam)
                 curves[(group, tag, float(ang))] = (b.pop("curve"), af.pop("curve"))
                 row.update({f"{k}_check_before": v for k, v in b.items()})
                 row.update({f"{k}_check_after": v for k, v in af.items()})
             rows.append(row)
-            print(f"   vza {ang:+5.1f}: t_scale={ts:.3f} t_spread={te:.3f} gain={gain:.3f} shift={shift:+.3f}  NLL {nll_before:.3f} -> {nll_after:.3f}"
+            print(f"   vza {ang:+5.1f}: t_scale={ts:.3f} t_spread={te:.3f}  NLL {nll_before:.3f} -> {nll_after:.3f}"
                   + (f"  check cov80 {row['cov80_check_before']:.3f} -> {row['cov80_check_after']:.3f}" if o_chk else ""))
         fcal = mcfg.get("calibration_file") or calibration_path(mcfg)
         if not a.dry_run:
@@ -254,7 +266,8 @@ def main():
                         "cov80_check_before", "cov80_check_after"] if c in t.columns]
     to_latex(t[cols], os.path.join(out_dir, "T_recal_params.tex"),
              f"Recalibration parameters ({method}) fitted on {fd.get('name', 'calibration region')} and "
-             "checked on the independent half (cloudy pixels).", "tab:recal")
+             "checked on the independent half (" + ("in-cloud pixels, true COT" if mask == "true" else "cloudy pixels, true or predicted COT")
+             + f" >= {thr}).", "tab:recal")
     figures(t, curves, out_dir, cfg.get("formats", ["pdf", "png"]))
     print(f"[recalibrate] -> {out_dir}")
 

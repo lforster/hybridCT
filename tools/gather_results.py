@@ -19,6 +19,8 @@ Copies results into one directory (and optionally a .tar.gz), keeping each run's
   <out>/truemask/        true-COT cloud-mask rerun: uq/ (output/uq_eval_40m_truemask: tables, figures,
                          binned_reliability, mask_comparison), manuscript/ (output/manuscript_40m_truemask),
                          configs/ (config/uq_eval_40m_*_truemask.yaml)
+  <out>/incloud/         in-cloud recalibration rerun: recal/, uq/, uq_truemask/, compare/, release/,
+                         manuscript/, case/<case dirs>, configs/
   <out>/logs/            logs/*.out (with --logs)
 
 Only result-type files are copied (csv tex json yaml txt md pdf png svg jpg); caches, bundles,
@@ -37,6 +39,7 @@ Usage (repository root, any environment with Python 3):
   python gather_results.py --stages release case diversity --tar --logs   # release prep + diversity demo
   python gather_results.py --stages binned --tar --logs   # binned error-uncertainty reliability
   python gather_results.py --stages truemask --tar --logs   # true-COT cloud-mask rerun
+  python gather_results.py --stages incloud --tar --logs    # in-cloud recalibration rerun
 """
 from __future__ import annotations
 
@@ -53,7 +56,8 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 MIMO = os.path.join("emulator", "mimo")
 CASE_GLOB = os.path.join("reconstruction", "results", "wc_les_RICO_40m_80kmx80km_T_qc_*h", "uq_case_study_40m_*")
 
-# stage -> list of (source glob relative to repo, destination subdir; None = basename of match)
+# stage -> list of (source glob relative to repo, destination subdir; None = basename of match;
+#          "{name}" in the subdir is replaced by the basename of each match)
 STAGES = {
     "deploy": [(os.path.join(MIMO, "output", "deploy_40m"), "")],
     "recal": [(os.path.join(MIMO, "output", "recalibration_40m"), "")],
@@ -78,6 +82,15 @@ STAGES = {
     "truemask": [(os.path.join(MIMO, "output", "uq_eval_40m_truemask"), "uq"),
                  (os.path.join(MIMO, "output", "manuscript_40m_truemask"), "manuscript"),
                  (os.path.join(MIMO, "config", "uq_eval_40m_*_truemask.yaml"), "configs")],
+    "incloud": [(os.path.join(MIMO, "output", "recalibration_40m_incloud"), "recal"),
+                (os.path.join(MIMO, "output", "uq_eval_40m_incloud"), "uq"),
+                (os.path.join(MIMO, "output", "uq_eval_40m_incloud_truemask"), "uq_truemask"),
+                (os.path.join(MIMO, "output", "compare_40m_incloud"), "compare"),
+                (os.path.join(MIMO, "output", "release_40m_incloud"), "release"),
+                (os.path.join(MIMO, "output", "manuscript_40m_incloud"), "manuscript"),
+                (CASE_GLOB.replace("uq_case_study_40m_*", "uq_case_study_40m_incloud_*"), os.path.join("case", "{name}")),
+                (os.path.join(MIMO, "config", "*_incloud*.yaml"), "configs"),
+                (os.path.join(MIMO, "config", "deployed_40m_incloud"), os.path.join("configs", "deployed_40m_incloud"))],
 }
 EXPECTED = {  # runs that should exist once the pipeline has finished (reported if missing)
     "uq": [f"{n}_{c}" for n in ("single", "multi") for c in ("raw", "cal")],
@@ -101,6 +114,18 @@ EXPECTED_FILES = {  # key outputs (relative to the repo) reported in STATUS.md w
         os.path.join("single_cal", "binned_reliability", "BINNED_STATUS.md"),
         os.path.join("multi_cal", "binned_reliability", "BINNED_STATUS.md"),
         os.path.join("mask_comparison", "MASK_COMPARISON.md"))],
+    "incloud": [os.path.join(MIMO, "output", f) for f in (
+        os.path.join("recalibration_40m_incloud", "T_recal_params.csv"),
+        os.path.join("uq_eval_40m_incloud", "single_cal", "tables", "T1_overall.csv"),
+        os.path.join("uq_eval_40m_incloud", "multi_cal", "tables", "T1_overall.csv"),
+        os.path.join("uq_eval_40m_incloud_truemask", "single_cal", "tables", "T1_overall.csv"),
+        os.path.join("uq_eval_40m_incloud_truemask", "multi_cal", "tables", "T1_overall.csv"),
+        os.path.join("uq_eval_40m_incloud_truemask", "single_cal", "binned_reliability", "BINNED_STATUS.md"),
+        os.path.join("compare_40m_incloud", "C1_overall_long.csv"),
+        os.path.join("release_40m_incloud", "R3_3d_loco_summary.csv"),
+        os.path.join("release_40m_incloud", "R4_ood_diagnosis_summary.csv"),
+        os.path.join("manuscript_40m_incloud", "uq_per_angle_skill.png"),
+        os.path.join("recalibration_40m_incloud", "comparison", "RECAL_COMPARISON.md"))],
 }
 KEEP = {".csv", ".tex", ".json", ".yaml", ".yml", ".txt", ".md", ".pdf", ".png", ".svg", ".jpg", ".jpeg"}
 FIG = {".pdf", ".png", ".svg", ".jpg", ".jpeg"}
@@ -132,7 +157,7 @@ def gather(args):
                 st["missing"].append(pattern)
                 continue
             for src in matches:
-                sub = os.path.basename(src) if dest is None else dest
+                sub = os.path.basename(src) if dest is None else dest.format(name=os.path.basename(src))
                 if dest is None:
                     st["runs"].append(sub)
                 for p, rel in _walk(src):

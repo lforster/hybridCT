@@ -16,6 +16,9 @@ Copies results into one directory (and optionally a .tar.gz), keeping each run's
                          bias UQ runs, bias compare, registration CKA, generated configs)
   <out>/binned/<variant>/ run_uq_binned_reliability.py: output/uq_eval_40m/<variant>/binned_reliability
                          (T7..T10, F11..F13, examples/, BINNED_STATUS.md)
+  <out>/truemask/        true-COT cloud-mask rerun: uq/ (output/uq_eval_40m_truemask: tables, figures,
+                         binned_reliability, mask_comparison), manuscript/ (output/manuscript_40m_truemask),
+                         configs/ (config/uq_eval_40m_*_truemask.yaml)
   <out>/logs/            logs/*.out (with --logs)
 
 Only result-type files are copied (csv tex json yaml txt md pdf png svg jpg); caches, bundles,
@@ -33,6 +36,7 @@ Usage (repository root, any environment with Python 3):
   python gather_results.py --stages n705v followup --tar --logs   # variant study + follow-up tests
   python gather_results.py --stages release case diversity --tar --logs   # release prep + diversity demo
   python gather_results.py --stages binned --tar --logs   # binned error-uncertainty reliability
+  python gather_results.py --stages truemask --tar --logs   # true-COT cloud-mask rerun
 """
 from __future__ import annotations
 
@@ -71,6 +75,9 @@ STAGES = {
     "investigate": [(os.path.join(MIMO, "output", "investigate_40m"), "")],
     "binned": [(os.path.join(MIMO, "output", "uq_eval_40m", f"{n}_{c}", "binned_reliability"), f"{n}_{c}")
                for n in ("single", "multi") for c in ("raw", "cal")],
+    "truemask": [(os.path.join(MIMO, "output", "uq_eval_40m_truemask"), "uq"),
+                 (os.path.join(MIMO, "output", "manuscript_40m_truemask"), "manuscript"),
+                 (os.path.join(MIMO, "config", "uq_eval_40m_*_truemask.yaml"), "configs")],
 }
 EXPECTED = {  # runs that should exist once the pipeline has finished (reported if missing)
     "uq": [f"{n}_{c}" for n in ("single", "multi") for c in ("raw", "cal")],
@@ -89,6 +96,11 @@ EXPECTED_FILES = {  # key outputs (relative to the repo) reported in STATUS.md w
     "investigate": [os.path.join(MIMO, "output", "investigate_40m", "INVESTIGATE_STATUS.md")],
     "binned": [os.path.join(MIMO, "output", "uq_eval_40m", f"{n}_cal", "binned_reliability", "BINNED_STATUS.md")
                for n in ("single", "multi")],
+    "truemask": [os.path.join(MIMO, "output", "uq_eval_40m_truemask", f) for f in (
+        os.path.join("single_cal", "tables", "T1_overall.csv"), os.path.join("multi_cal", "tables", "T1_overall.csv"),
+        os.path.join("single_cal", "binned_reliability", "BINNED_STATUS.md"),
+        os.path.join("multi_cal", "binned_reliability", "BINNED_STATUS.md"),
+        os.path.join("mask_comparison", "MASK_COMPARISON.md"))],
 }
 KEEP = {".csv", ".tex", ".json", ".yaml", ".yml", ".txt", ".md", ".pdf", ".png", ".svg", ".jpg", ".jpeg"}
 FIG = {".pdf", ".png", ".svg", ".jpg", ".jpeg"}

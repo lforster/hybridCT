@@ -276,11 +276,39 @@ def patch_ids(shape, patch_size):
     return ii * npy + jj
 
 
-def flatten_record(rec, thr, patch_size):
+CLOUD_MASKS = ("union", "true")
+
+
+def cloud_mask_mode(A) -> str:
+    """``analysis.cloud_mask`` from a config: 'union' (default) or 'true'.
+
+    union  cloudy = true COT >= thr OR ensemble-mean COT >= thr (V1-V5 manuscript results)
+    true   cloudy = true COT >= thr only (excludes clear-sky false positives)
+    ``true`` / ``false`` YAML booleans are accepted as 'true' / 'union'.
+    """
+    m = (A or {}).get("cloud_mask", "union")
+    if m is True:
+        m = "true"
+    elif m is False or m is None:
+        m = "union"
+    m = str(m).lower()
+    if m not in CLOUD_MASKS:
+        print(f"[WARN] unknown analysis.cloud_mask '{m}'; using 'union' (options: {', '.join(CLOUD_MASKS)})")
+        m = "union"
+    return m
+
+
+def cloudy_mask(y, mean, thr, mode="union"):
+    """Boolean cloudy-pixel mask for the chosen ``mode`` (see cloud_mask_mode)."""
+    return (y >= thr) if mode == "true" else ((y >= thr) | (mean >= thr))
+
+
+def flatten_record(rec, thr, patch_size, mask="union"):
     """Pixel table (dict of 1-D arrays) with patch metrics attached by patch id.
 
     Patch metrics are computed on the full maps *before* masking, then mapped
     to pixels by index, so there is no length mismatch after filtering.
+    ``mask`` selects the "cloudy" definition ('union' or 'true', see cloud_mask_mode).
     """
     if "tau_true" not in rec:
         rec = load_arrays(rec)
@@ -304,13 +332,13 @@ def flatten_record(rec, thr, patch_size):
     t = {"y": yf, "loc": loc, "scale": scale, "mean": mean, "ale": ale, "epi": epi,
          "tot": ale + epi, "patch_id": pid, "cot_range_patch": (pmax - pmin)[pid],
          "cloud_fraction_patch": cf[pid], "cot_std_patch": pstd[pid],
-         "cloudy": (yf >= thr) | (mean >= thr)}
+         "cloudy": cloudy_mask(yf, mean, thr, mask)}
     return {k: v[valid] for k, v in t.items()}
 
 
-def make_tables(rec, thr, patch, subsets, max_pixels, rng):
+def make_tables(rec, thr, patch, subsets, max_pixels, rng, mask="union"):
     """Pre-subsampled float32 pixel tables per subset (keeps memory bounded at 40 m)."""
-    t = flatten_record(rec, thr, patch)
+    t = flatten_record(rec, thr, patch, mask)
     out = {}
     for name in subsets:
         s = _subset(t, name, max_pixels, rng)
@@ -341,6 +369,9 @@ def analyze(cfg: Dict[str, Any]):
     out_dir = cfg["output_dir"]
     tdir, fdir = os.path.join(out_dir, "tables"), os.path.join(out_dir, "figures")
     thr = A.get("cloud_threshold", 0.05)
+    mask = cloud_mask_mode(A)
+    print(f"[analyze] cloudy pixels: {'true COT' if mask == 'true' else 'true or predicted COT'} >= {thr} "
+          f"(analysis.cloud_mask={mask})")
     patch = A.get("patch_size", 32)
     max_px = A.get("max_pixels", 2_000_000)
     subsets = A.get("subsets", ["all", "cloudy"])
@@ -373,7 +404,7 @@ def analyze(cfg: Dict[str, Any]):
     need = sorted(set(subsets) | {"cloudy"})
     min_px = int(A.get("min_cloudy_pixels", 100))
     for r in base:
-        t = make_tables(r, thr, patch, need, max_px, rng)
+        t = make_tables(r, thr, patch, need, max_px, rng, mask)
         n_cl, y_all = t["cloudy"]["y"].size, t[need[0]]["y"]
         if n_cl < min_px:   # nothing (or almost nothing) above the cloud threshold: metrics undefined
             ymax = float(np.nanmax(y_all)) if y_all.size and np.isfinite(y_all).any() else float("nan")
@@ -484,7 +515,7 @@ def analyze(cfg: Dict[str, Any]):
     noisy = [r for r in recs if r["dataset"] == cfg.get("noise_dataset", ref)]
     rows = []
     for r in noisy:
-        s = subset(make_tables(r, thr, patch, ["cloudy"], max_px, rng), "cloudy")
+        s = subset(make_tables(r, thr, patch, ["cloudy"], max_px, rng, mask), "cloudy")
         if s["y"].size < min_px:
             continue
         pv = U.pit(s["y"], s["loc"], s["scale"], fam)
@@ -536,14 +567,14 @@ def analyze(cfg: Dict[str, Any]):
     rec_map = next((r for r in base if r["dataset"] == ref and float(r["angle"]) == map_angle), None)
     rec_map = load_arrays(rec_map) if rec_map is not None else None
     if rec_map is not None and rec_map["tau_true"].ndim == 2:
-        _safe_fig(fig_maps, rec_map, thr, A.get("map_window"), fdir, fig_cfg)
+        _safe_fig(fig_maps, rec_map, thr, A.get("map_window"), fdir, fig_cfg, mask)
     if len(t4) and t4.noise.nunique() > 1:
         _safe_fig(fig_noise, t4, colors, fdir, fig_cfg)
     if ref_tabs:
         _safe_fig(fig_err_vs_std, ref_tabs, focus, fdir, fig_cfg)
 
     with open(os.path.join(out_dir, "analysis_config_used.json"), "w") as f:
-        json.dump(cfg, f, indent=2, default=str)
+        json.dump({**cfg, "cloud_mask_used": mask}, f, indent=2, default=str)
     print(f"[analyze] tables -> {tdir}\n[analyze] figures -> {fdir}")
     return t1, t2, t3, t4
 
@@ -710,7 +741,7 @@ def fig_vs_vza(t1c, datasets, fdir, fc):
     save_fig(fig, fdir, "F7_metrics_vs_vza", fc)
 
 
-def fig_maps(rec, thr, window, fdir, fc):
+def fig_maps(rec, thr, window, fdir, fc, mask="union"):
     y = rec["tau_true"]
     mean, ale, epi = U.member_moments(rec["loc"], rec["scale"], rec["family"])
     pv = U.pit(y, rec["loc"], rec["scale"], rec["family"])
@@ -723,7 +754,7 @@ def fig_maps(rec, thr, window, fdir, fc):
     if window:
         sl = (slice(*window[0]), slice(*window[1]))
         y, mean, ale, epi, hit, z = (v[sl] for v in (y, mean, ale, epi, hit, z))
-    clear = (y < thr) & (mean < thr)
+    clear = ~cloudy_mask(np.nan_to_num(y, nan=-1.0), np.nan_to_num(mean, nan=-1.0), thr, mask)
     hit[clear] = np.nan
     vmax = np.nanpercentile(y, 99.5)
     err = mean - y
@@ -788,7 +819,11 @@ def main():
     cfg = read_yaml(args.yaml)
     cfg.setdefault("cache_dir", os.path.join(cfg["output_dir"], "cache"))
     if args.stage in ("predict", "all"):
-        stage_predict(cfg, args.overwrite)
+        if cfg.get("cache_readonly"):   # e.g. *_truemask.yaml: caches belong to another run
+            print(f"[WARN] cache_readonly: skipping --stage predict (reusing {cfg['cache_dir']}); "
+                  "run predict with the base config if caches are missing")
+        else:
+            stage_predict(cfg, args.overwrite)
     if args.stage in ("analyze", "all"):
         analyze(cfg)
 

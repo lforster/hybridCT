@@ -50,7 +50,7 @@ for _p in (_REPO, os.path.join(_REPO, "emulator", "mimo", "pyct")):
 from emulator.mimo.pyct import uq_metrics as U  # noqa: E402
 from emulator.mimo.pyct.utils import read_yaml  # noqa: E402
 from emulator.mimo.run_uq_analysis import (STYLE, WIDTH, SCALAR_KEYS, load_arrays,  # noqa: E402
-                                           flatten_record, patch_ids)
+                                           flatten_record, patch_ids, cloud_mask_mode)
 
 COMPONENTS = (("tot", "Total"), ("ale", "Aleatoric"), ("epi", "Epistemic"))
 LEVELS = np.round(np.linspace(0.05, 0.95, 19), 2)
@@ -167,7 +167,7 @@ def run_task(task, n_bins, n_joint, examples, overwrite, seed) -> Tuple[str, str
     min_px = int(A.get("min_cloudy_pixels", 100))
     try:
         full = load_arrays(rec)
-        t = flatten_record(full, thr, patch)
+        t = flatten_record(full, thr, patch, cloud_mask_mode(A))
     except Exception as e:  # unreadable cache
         return fout, f"skip (unreadable cache {os.path.basename(rec['path'])}: {e})"
     m = t["cloudy"]
@@ -182,7 +182,8 @@ def run_task(task, n_bins, n_joint, examples, overwrite, seed) -> Tuple[str, str
     pv = U.pit(s["y"], s["loc"], s["scale"], fam)
     err = s["mean"] - s["y"]
     base = {"config": task["tag"], "dataset": rec["dataset"], "group": rec.get("group", ""),
-            "vza": float(rec["angle"]), "family": fam}
+            "vza": float(rec["angle"]), "family": fam,
+            "cloud_mask": "true_cot" if cloud_mask_mode(A) == "true" else "union"}   # 'true' would read back as a bool
 
     rows_1d = []
     rho = {}
@@ -406,7 +407,13 @@ def summarize(yamls, args):
             _fig_joint(t8[(t8.dataset == ref) & (t8.vza.isin(focus))], ref, fdir)
         if len(t9):
             _fig_cot(t9[t9.dataset.isin([ref] + [d for d in t9.dataset.unique() if d != ref])], ref, fdir)
-        _status(ts, t7, t9, ref, out, os.path.basename(y))
+        mode = cloud_mask_mode(cfg.get("analysis", {}))
+        used = sorted({"true" if p["summary"].get("cloud_mask") in ("true_cot", "true") else "union"
+                       for p in parts})
+        if used != [mode]:
+            print(f"[WARN] {os.path.basename(y)}: parts use cloud_mask {used} but the config says '{mode}'; "
+                  "rerun --stage bins --overwrite for a consistent set")
+        _status(ts, t7, t9, ref, out, os.path.basename(y), "/".join(used))
         print(f"[summarize] {os.path.basename(y)} -> {out}")
 
 
@@ -480,8 +487,9 @@ def _fig_cot(d, ref, fdir):
     plt.close(fig)
 
 
-def _status(ts, t7, t9, ref, out, cfg_name):
-    L = [f"# Binned reliability: {cfg_name}", ""]
+def _status(ts, t7, t9, ref, out, cfg_name, mask="union"):
+    desc = "true COT >= threshold" if mask == "true" else "true or predicted COT >= threshold"
+    L = [f"# Binned reliability: {cfg_name}", "", f"Cloudy pixels: {desc} (analysis.cloud_mask={mask}).", ""]
     if ts.empty:
         L.append("No parts.")
     else:
